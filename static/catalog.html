@@ -189,7 +189,7 @@ function draw(box, dir, up, w, h, pad, outer = null, sec = false) {
   const t = targets(w, h);
   renderer.setSize(w, h, false);
   edgeMat.resolution.set(w, h);
-  for (const m of meshes) m.material = m.userData.ctx ? ghost : (styleColor ? m.userData.mat : fill);
+  for (const m of meshes) m.material = m.userData.ctx ? ghost : (styleColor ? m.userData.cmat : fill);
   renderer.clippingPlanes = sec ? section.planes : [];
   section.active = sec; section.sync(); section.mode('hatch');
   setEdges(true);
@@ -287,12 +287,13 @@ function callouts(v, labels) {
       for (let i = 0; i < pos.count; i += step) cand.push(v.project(p.fromBufferAttribute(pos, i).applyMatrix4(m.matrixWorld)));
     }
     cand.sort((a, b2) => Math.hypot(a[0] - cx0, a[1] - cy0) - Math.hypot(b2[0] - cx0, b2[1] - cy0));
-    for (const [x, y] of cand.slice(0, 80)) {
-      // 頂点そのものは輪郭の上なので、中心の方へ少し寄せてから当てる
-      const k = (x === cx0 && y === cy0) ? 0 : 0.15;
-      const hx = x + (cx0 - x) * k, hy = y + (cy0 - y) * k;
-      const hit = v.pick(hx, hy);
-      if (hit && inSet(hit.object, set)) return { x: hx, y: hy, text: l.text };
+    for (const [x, y] of cand.slice(0, 160)) {
+      // 頂点そのものは輪郭の上なので、中心の方へ少し寄せてから当てる。輪の形（中心が穴）は、寄せると穴に落ちるので外へも試す
+      for (const k of ((x === cx0 && y === cy0) ? [0] : [0.15, 0.04, -0.04])) {
+        const hx = x + (cx0 - x) * k, hy = y + (cy0 - y) * k;
+        const hit = v.pick(hx, hy);
+        if (hit && inSet(hit.object, set)) return { x: hx, y: hy, text: l.text };
+      }
     }
     return { x: cx0, y: cy0, text: l.text };
   }).filter(Boolean);
@@ -313,7 +314,8 @@ function callouts(v, labels) {
       g.strokeStyle = '#2f6fde'; g.lineWidth = 2;
       g.beginPath(); g.moveTo(it.x, it.y); g.lineTo(ex, ly[i]); g.lineTo(side < 0 ? lx + tw + 4 : lx - tw - 4, ly[i]); g.stroke();
       g.fillStyle = '#2f6fde'; g.beginPath(); g.arc(it.x, it.y, 5, 0, Math.PI * 2); g.fill(); g.fillStyle = '#1b1d22';
-      g.textAlign = side < 0 ? 'left' : 'right'; g.fillText(it.text, lx, ly[i]);
+      g.fillStyle = 'rgba(255,255,255,0.85)'; g.fillRect(side < 0 ? lx - 4 : lx - tw - 4, ly[i] - 17, tw + 8, 34);   // 絵に重なっても読めるよう、見出しの下を白く
+      g.fillStyle = '#1b1d22'; g.textAlign = side < 0 ? 'left' : 'right'; g.fillText(it.text, lx, ly[i]);
     });
   }
 }
@@ -335,7 +337,8 @@ async function build() {
   const run = await (await fetch(`/api/runs/${runId}`, { cache: 'no-store' })).json();
   $('title').textContent = `実行 ${run.id}「${run.title}」`;
   document.title = `図鑑 — ${run.title}`;
-  const entries = run.catalog || [];
+  const only = (q.get('item') || '').split(',').filter(Boolean);   // ?item=key,key：その項目だけ描く
+  const entries = (run.catalog || []).filter(e => !only.length || only.includes(e.key));
   if (!entries.length) {
     $('plates').innerHTML = '<p class="empty">この実行には図鑑の項目がありません。スクリプトで qm.catalog(...) を使って登録してください。</p>';
     return;
@@ -349,6 +352,10 @@ async function build() {
     ln.userData.edge = true; ln.raycast = () => {};
     m.add(ln);
     m.userData.mat = m.material;
+    // 色つき：金属の部品も黒くならないよう、基本色だけの光の計算の軽い材質で描く（透明はそのまま）
+    const mt0 = [].concat(m.material)[0];
+    m.userData.cmat = new THREE.MeshLambertMaterial({ color: mt0?.color || new THREE.Color(0.7, 0.7, 0.7), transparent: !!mt0?.transparent,
+      opacity: mt0?.opacity ?? 1, side: mt0?.side ?? THREE.FrontSide, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 });
   }
 
   $('toc').hidden = false;
@@ -385,6 +392,33 @@ function drawSection(e, box, outer) {
   return { cv: d.cv, cap: `断面図（${String(ax).toUpperCase()} = ${mm(v)} mm の面で切り、${a.from}見る。切り口は斜線、部品ごとに向きを変える）` };
 }
 
+/** 分解図。e.explode（[{offset: Blender の (dx,dy,dz) m, objects}]）の部品をずらして等角図を描き、もとの位置からの点線と引き出し線を付ける */
+function nodeOf(name) { let hit = null; model.traverse(o => { if (!hit && o.name === name) hit = o; }); return hit; }
+function drawExploded(e, isoDir) {
+  const groups = (e.explode || []).filter(gp => gp.objects.length);
+  if (!groups.length) return null;
+  const moved = [], guides = [];
+  for (const gp of groups) {
+    const c0 = boxOf(gp.objects).getCenter(new THREE.Vector3());
+    const off = V(gp.offset[0], gp.offset[2], -gp.offset[1]);        // Blender（Z が上）→ three.js（Y が上）
+    for (const n of gp.objects) { const o = nodeOf(n); if (o) { o.position.add(off); moved.push([o, off]); } }
+    guides.push([c0, c0.clone().add(off)]);
+  }
+  model.updateMatrixWorld(true);
+  const ctx = meshes.filter(m => m.visible && m.userData.ctx);
+  for (const m of ctx) m.visible = false;                         // 周りの部品（薄く描く）は、分解図には描かない
+  const d = draw(boxOf(e.objects), isoDir, V(0, 1, 0), 1100, a => Math.min(1250, Math.max(560, 1100 / a)), 0.2, null);
+  const g = d.cv.getContext('2d');
+  g.save(); g.strokeStyle = '#8f96a3'; g.lineWidth = 1.5; g.setLineDash([7, 6]);
+  for (const [a, b] of guides) { const [x0, y0] = d.project(a), [x1, y1] = d.project(b); g.beginPath(); g.moveTo(x0, y0); g.lineTo(x1, y1); g.stroke(); }
+  g.restore();
+  callouts(d, e.labels || []);
+  for (const m of ctx) m.visible = true;
+  for (const [o, off] of moved) o.position.sub(off);
+  model.updateMatrixWorld(true);
+  return { cv: d.cv, cap: '分解図（部品を組み立ての向きにずらして描く。点線は、もとの位置からずらした向き）' };
+}
+
 function plate(e, i) {
   const sec = document.createElement('section');
   sec.className = 'plate'; sec.id = `p-${i}`;
@@ -396,10 +430,12 @@ function plate(e, i) {
   const box = boxOf(e.objects);
   const outer = (e.context_objects || []).length ? boxOf(e.objects.concat(e.context_objects)) : null;
   const vw = e.view || 'front';
-  const iso = draw(box, V(/left/.test(vw) ? -1 : 1, 0.75, /rear/.test(vw) ? -1.15 : 1.15).normalize(), V(0, 1, 0), 1100, a => Math.min(1250, Math.max(560, 1100 / a)), 0.26, outer);
-  callouts(iso, e.labels || []);
+  const isoDir = V(/left/.test(vw) ? -1 : 1, /under/.test(vw) ? -0.75 : 0.75, /rear/.test(vw) ? -1.15 : 1.15).normalize();   // under：下から（裏の側を見せる）
+  const iso = draw(box, isoDir, V(0, 1, 0), 1100, a => Math.min(1250, Math.max(560, 1100 / a)), 0.26, outer);
+  if (!(e.explode || []).some(gp => gp.objects.length)) callouts(iso, e.labels || []);   // 分解図があれば、引き出し線は分解図にだけ
   const orthos = VIEWS.map(vw => { const d = draw(box, vw.dir, vw.up, 620, 400, 0.22, outer); dims(d); return { ...d, cap: vw.cap }; });
   const secFig = drawSection(e, box, outer);
+  const expFig = drawExploded(e, isoDir);
   const s = box.getSize(new THREE.Vector3());
   const rows = (e.labels || []).map(l => {
     const b = boxOf(l.objects), z = b.getSize(new THREE.Vector3());
@@ -410,15 +446,17 @@ function plate(e, i) {
       <span class="group">${esc(e.group || '')}　部品 ${e.objects.length} 点・全体 ${mm(s.x)} × ${mm(s.z)} × ${mm(s.y)} mm（X×Y×Z）</span></div>
     ${e.description ? `<p class="desc">${esc(e.description)}</p>` : ''}
     <div class="figs">
-      <figure><img alt="等角図"><figcaption>等角図（${/rear/.test(e.view || '') ? '後ろ' : '前'}${/left/.test(e.view || '') ? '左' : '右'}の上から。引き出し線は主な部品）</figcaption></figure>
+      <figure><img alt="等角図"><figcaption>等角図（${/rear/.test(e.view || '') ? '後ろ' : '前'}${(/left/.test(e.view || '') ? -1 : 1) === (e.left === '+X' ? 1 : -1) ? '左' : '右'}${/under/.test(e.view || '') ? 'の下から' : 'の上から'}。${(e.explode || []).some(gp => gp.objects.length) ? '引き出し線は下の分解図' : '引き出し線は主な部品'}）</figcaption></figure>
       <div class="ortho">${orthos.map(o => `<figure><img alt="${esc(o.cap)}"><figcaption>${esc(o.cap)}　寸法は mm</figcaption></figure>`).join('')}</div>
     </div>
     ${secFig ? `<figure class="secfig"><img alt="断面図"><figcaption>${esc(secFig.cap)}</figcaption></figure>` : ''}
+    ${expFig ? `<figure class="secfig expfig"><img alt="分解図"><figcaption>${esc(expFig.cap)}</figcaption></figure>` : ''}
     ${rows ? `<table><thead><tr><th>部品</th><th>オブジェクト数</th><th>大きさ X × Y × Z（mm）</th></tr></thead><tbody>${rows}</tbody></table>` : ''}`;
   const imgs = sec.querySelectorAll('img');
   imgs[0].src = iso.cv.toDataURL('image/png');
   orthos.forEach((o, k) => { imgs[k + 1].src = o.cv.toDataURL('image/png'); });
-  if (secFig) sec.querySelector('.secfig img').src = secFig.cv.toDataURL('image/png');
+  if (secFig) sec.querySelector('.secfig:not(.expfig) img').src = secFig.cv.toDataURL('image/png');
+  if (expFig) sec.querySelector('.expfig img').src = expFig.cv.toDataURL('image/png');
   return sec;
 }
 
@@ -435,6 +473,7 @@ $('style').onchange = async () => {
   scene.remove(model); meshes = []; model = null;
   await build();
 };
+if (new URLSearchParams(location.search).get('style') === 'color') { styleColor = true; $('style').value = 'color'; }   // ?style=color：色つきで開く
 build().catch(err => { $('plates').innerHTML = `<p class="empty">読み込めませんでした: ${esc(err.message || err)}</p>`; });
 </script>
 </body>

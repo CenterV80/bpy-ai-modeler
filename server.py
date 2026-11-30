@@ -42,8 +42,11 @@ ap.add_argument("--lib", action="append", metavar="DIR",
                 default=[d for d in os.environ.get("BPY_MODELER_LIBS", "").split(os.pathsep) if d],
                 help="部品集のフォルダ。中の .py を読み込み、スクリプトの中でファイル名のまま使える（例：f1.py → f1）。何度でも指定できる")
 ap.add_argument("--out", default=os.environ.get("BPY_MODELER_OUT", str(ROOT / "output")), help="結果を保存するフォルダ")
+ap.add_argument("--keep", type=int, default=int(os.environ.get("BPY_MODELER_KEEP", "100")),
+                help="実行の履歴を新しい順に何件残すか（古いものは消す。0 で消さない。output/keep.txt に書いた番号は残す）")
 ap.add_argument("--timeout", type=float, default=float(os.environ.get("BPY_MODELER_TIMEOUT", "240")),
                 help="スクリプト1回の制限時間（秒、macOS / Linux のみ）")
+ap.add_argument("--hq", metavar="JSON", help=argparse.SUPPRESS)   # ビューアーの「高品質」：頼みの JSON を読み、Cycles で 1 枚描いて終わる（サーバーが別のプロセスで呼ぶ）
 ARGS = ap.parse_args()
 
 if ARGS.stdio:
@@ -327,7 +330,16 @@ def resolve_catalog(per: list[dict]) -> list[dict]:
                 labels.append({"prefix": pre, "text": text, "objects": hit})
         ctx_pats = it.get("context") or []
         ctx = [n for n in names if n not in objs and any(n == p or n.startswith(p) for p in ctx_pats)]
-        out.append({**it, "objects": objs, "box": size, "labels": labels, "context_objects": ctx})
+        best = {}                                          # 分解図：部品ごとに、いちばん長く当たる先頭のずらし方
+        for pre, off in (it.get("explode") or {}).items():
+            for n in objs:
+                if (n == pre or n.startswith(pre)) and (n not in best or len(pre) > best[n][0]):
+                    best[n] = (len(pre), tuple(off))
+        groups = {}
+        for n, (_, off) in best.items():
+            groups.setdefault(off, []).append(n)
+        explode = [{"offset": list(off), "objects": ns} for off, ns in groups.items()]
+        out.append({**it, "objects": objs, "box": size, "labels": labels, "context_objects": ctx, "explode": explode})
     return out
 
 
@@ -372,7 +384,8 @@ def export_all(folder: Path) -> list[str]:
     if not any(o.type == "MESH" for o in bpy.context.scene.objects):
         return errs
     jobs = {
-        "glb": lambda p: bpy.ops.export_scene.gltf(filepath=p, export_format="GLB", export_apply=True),
+        # extras：材質の仕上げ（qm.material(finish=)）などの印を glb に載せる（高品質の絵が読む）
+        "glb": lambda p: bpy.ops.export_scene.gltf(filepath=p, export_format="GLB", export_apply=True, export_extras=True),
         # センチ単位で頂点に焼き込み、Maya / Unity で拡大率 1・回転 0 のまま正しい大きさになるようにする
         "fbx": lambda p: bpy.ops.export_scene.fbx(filepath=p, use_mesh_modifiers=True, object_types={"MESH"},
                                                   apply_scale_options="FBX_SCALE_NONE", apply_unit_scale=True,
@@ -581,6 +594,11 @@ def _axis_label(v) -> str:
     return ("+" if v[i] > 0 else "-") + "XYZ"[i]
 
 
+def _node(tree, kind: str):
+    """ノードを種類で探す（表示名は英語以外の UI では訳されるので、名前では探さない）"""
+    return next(n for n in tree.nodes if n.type == kind)
+
+
 def _use_nodes(idblock) -> None:
     """Blender 5 では use_nodes が非推奨（常に有効）。古い版のために、あるときだけ設定する"""
     import warnings
@@ -593,7 +611,10 @@ def _use_nodes(idblock) -> None:
 def render_views(views: list[str], size: int, look: str = "clay", wire: bool = True, ortho: bool = False,
                  grid: float | None = None) -> tuple[bytes, list[str]]:
     """Cycles（CPU）で絵を描き、(PNG のバイト列, 視点ごとの説明) を返す。複数の視点は横に並べる。
-    look="clay" は粘土色、"material" はマテリアルとテクスチャのまま。wire でポリゴンの辺を重ねる。
+    少ないサンプルのざらつきは、ノイズ除去（OpenImageDenoise）で消す。この大きさ（768 ピクセルまで）では、
+    GPU は模型を送る手間のほうが大きく、CPU より遅かった（2,000 部品の模型で 3.6 秒と 10.8 秒）。
+    look="clay" は粘土色、"material" はマテリアルとテクスチャのまま（static/hdri の撮影スタジオの照明があれば、それで照らす）。
+    wire でポリゴンの辺を重ねる。
     ortho=True なら遠近のない正投影で、白地に寸法のグリッド（間隔 grid メートル、省略時は自動）を引いた図面風にする"""
     import numpy as np
 
@@ -614,7 +635,7 @@ def render_views(views: list[str], size: int, look: str = "clay", wire: bool = T
     def material(name, color, rough=0.6):
         m = bpy.data.materials.new(name)
         _use_nodes(m)
-        bsdf = m.node_tree.nodes.get("Principled BSDF")
+        bsdf = _node(m.node_tree, "BSDF_PRINCIPLED")
         bsdf.inputs["Base Color"].default_value = (*color, 1)
         bsdf.inputs["Roughness"].default_value = rough
         temp.append(m)
@@ -645,10 +666,24 @@ def render_views(views: list[str], size: int, look: str = "clay", wire: bool = T
         temp += [wo, wm]
     world = bpy.data.worlds.new("_world")
     _use_nodes(world)
-    world.node_tree.nodes["Background"].inputs["Color"].default_value = (0.22, 0.23, 0.26, 1)
-    world.node_tree.nodes["Background"].inputs["Strength"].default_value = 1.0
+    bg = _node(world.node_tree, "BACKGROUND")
+    bg.inputs["Color"].default_value = (0.22, 0.23, 0.26, 1)
+    bg.inputs["Strength"].default_value = 1.0
+    hdri = ROOT / "static" / "hdri" / "studio_small_09_1k.hdr"
+    studio = look == "material" and hdri.is_file()
+    if studio:  # マテリアルのままのときは、撮影スタジオの照明（映り込みと柔らかい影）で照らす。カメラに写る背景は無地のまま
+        nt = world.node_tree
+        env = nt.nodes.new("ShaderNodeTexEnvironment")
+        env.image = bpy.data.images.load(str(hdri), check_existing=True)
+        nt.links.new(env.outputs["Color"], bg.inputs["Color"])
+        plain, path, mix = (nt.nodes.new(k) for k in ("ShaderNodeBackground", "ShaderNodeLightPath", "ShaderNodeMixShader"))
+        plain.inputs["Color"].default_value = (0.22, 0.23, 0.26, 1)
+        nt.links.new(path.outputs["Is Camera Ray"], mix.inputs["Fac"])
+        nt.links.new(bg.outputs["Background"], mix.inputs[1])
+        nt.links.new(plain.outputs["Background"], mix.inputs[2])
+        nt.links.new(mix.outputs["Shader"], _node(nt, "OUTPUT_WORLD").inputs["Surface"])
     sun_d = bpy.data.lights.new("_sun", "SUN")
-    sun_d.energy = 3.0
+    sun_d.energy = 0.0 if studio else 3.0
     sun = bpy.data.objects.new("_sun", sun_d)
     sun.rotation_euler = (math.radians(50), 0, math.radians(30))
     sc.collection.objects.link(sun)
@@ -660,11 +695,17 @@ def render_views(views: list[str], size: int, look: str = "clay", wire: bool = T
     sc.collection.objects.link(cam)
     temp += [world, sun, sun_d, cam, cam_d]
     old = (sc.world, sc.camera, sc.render.engine, sc.render.resolution_x, sc.render.resolution_y, sc.render.filepath)
+    old_view = sc.view_settings.view_transform
     sc.world, sc.camera = world, cam
     sc.render.engine = "CYCLES"
     sc.cycles.device = "CPU"
-    sc.cycles.samples = 12
-    sc.cycles.use_denoising = False
+    sc.cycles.samples = 24
+    sc.cycles.use_denoising = True                     # ざらつきを消す（辺の線は、色と面の向きの絵で保たれる）
+    with contextlib.suppress(Exception):
+        sc.cycles.denoiser = "OPENIMAGEDENOISE"
+    if studio:  # 色を保つ変換（AgX では赤が桃色になる）。古い Blender に無ければそのまま
+        with contextlib.suppress(Exception):
+            sc.view_settings.view_transform = "Khronos PBR Neutral"
     sc.render.resolution_x = sc.render.resolution_y = size
     sc.render.film_transparent = bool(ortho)
     tiles, notes = [], []
@@ -701,6 +742,7 @@ def render_views(views: list[str], size: int, look: str = "clay", wire: bool = T
             tiles.append(arr)
     finally:
         sc.world, sc.camera, sc.render.engine, sc.render.resolution_x, sc.render.resolution_y, sc.render.filepath = old
+        sc.view_settings.view_transform = old_view
         for o in meshes:
             if o.name in old_mats:
                 for slot in o.material_slots:
@@ -854,10 +896,73 @@ def execute(code: str, title: str) -> dict:
                        files=[f for f in FORMATS if (folder / f"model.{f}").exists()])
             STATE["scene_run"] = run_id
         run["seconds"] = round(time.time() - t0, 2)
+        run["theme"] = theme_of(code, run["title"])
         (folder / "meta.json").write_text(json.dumps(run, ensure_ascii=False, indent=1), encoding="utf-8")
         _RUN_CACHE[folder.name] = run
         log(f"[run {run_id}] {'OK' if ok else 'ERROR'} {run['title']}")
+        prune_runs()
         return run
+
+
+def kept_runs() -> set[int]:
+    """output/keep.txt に書いた番号（1 行に 1 つ、または 98-169 のような範囲。# から後ろはメモ）。古くても消さない"""
+    keep = set()
+    try:
+        lines = (OUT / "keep.txt").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return keep
+    for line in lines:
+        s = line.split("#")[0].strip()
+        try:
+            a, _, b = s.partition("-")
+            keep.update(range(int(a), int(b or a) + 1))
+        except ValueError:
+            pass
+    return keep
+
+
+SLIM = ("model.fbx", "model.obj", "model.mtl", "model.stl", "model_obj.zip")   # 題材ごとに、いちばん新しい実行にだけ残す書き出し
+
+
+def theme_of(code: str, title: str) -> str:
+    """実行の題材：スクリプトが使う部品集（--lib）の名前。使っていなければ題"""
+    libs = sorted(n for n in LIBS if re.search(rf"(?<![\w.]){re.escape(n)}\.", code))
+    head = next((ln.strip().strip("#\"' ").strip() for ln in code.splitlines() if ln.strip()), "")[:60]   # 部品集を使わないスクリプトは 1 行目
+    return "+".join(libs) or (head if title.startswith("実行 ") and head else title)
+
+
+def prune_runs() -> None:
+    """実行の履歴を新しい ARGS.keep 件だけ残し、それより古いものを消す（0 なら消さない）。keep.txt の番号は残す。
+    書き出しのファイル（FBX・OBJ・STL・OBJ の zip）は、題材ごとにいちばん新しい実行にだけ残す（GLB・図鑑・スクリプトは残す）"""
+    if ARGS.keep > 0:
+        ids = sorted(int(d.name) for d in RUNS_DIR.iterdir() if d.is_dir() and d.name.isdigit())
+        old = [i for i in ids[:-ARGS.keep] if i not in kept_runs()]
+        for i in old:
+            name = f"{i:04d}"
+            shutil.rmtree(RUNS_DIR / name, ignore_errors=True)
+            _RUN_CACHE.pop(name, None)
+        if old:
+            log(f"古い実行を {len(old)} 件消した（新しい {ARGS.keep} 件と keep.txt の番号を残す）")
+    all_runs = runs()
+    latest = {}
+    for r in all_runs:
+        latest[r.get("theme") or r["title"]] = r["id"]
+    keep, slim = set(latest.values()), 0
+    for r in all_runs:
+        if r["id"] in keep:
+            continue
+        folder = RUNS_DIR / f"{r['id']:04d}"
+        gone = [f for f in (folder / n for n in SLIM) if f.exists()]
+        if not gone:
+            continue
+        for f in gone:
+            f.unlink(missing_ok=True)
+        r["files"] = [f for f in FORMATS if (folder / f"model.{f}").exists()]
+        (folder / "meta.json").write_text(json.dumps(r, ensure_ascii=False, indent=1), encoding="utf-8")
+        _RUN_CACHE[folder.name] = r
+        slim += 1
+    if slim:
+        log(f"書き出し（FBX・OBJ・STL・zip）を {slim} 件の古い実行から消した（題材ごとに新しい 1 件に残す）")
 
 
 def report(run: dict) -> str:
@@ -977,7 +1082,7 @@ async def run_script(code: str, title: str = "") -> str:
 async def render(views: list[str] | None = None, size: int = 384, run: int | None = None,
                  look: str = "clay", wire: bool = True, ortho: bool = False, grid_mm: float | None = None) -> list:
     """結果を絵にして見る（粘土色の面に、黒い線でポリゴンの辺を描いたもの）。
-    look: "clay"（粘土色。形とトポロジーを見る）か "material"（マテリアルとテクスチャのまま）
+    look: "clay"（粘土色。形とトポロジーを見る）か "material"（マテリアルとテクスチャのまま。撮影スタジオの照明で照らす）
     wire: ポリゴンの辺を重ねるか
     ortho: True なら遠近のない正投影で、白地にミリのグリッドを引いた図面風にする（寸法・位置合わせの確認に）
     grid_mm: グリッドの間隔（ミリ。省略時は大きさに合わせて 1・2・5 × 10^n から自動）
@@ -1070,6 +1175,13 @@ async def export(directory: str, name: str = "model", formats: list[str] | None 
     dest.mkdir(parents=True, exist_ok=True)
     done = []
     folder = RUNS_DIR / f"{r['id']:04d}"
+    if any(not (folder / f"model.{f}").exists() for f in formats if f in FORMATS):
+        # 古い実行は書き出しのファイルを消してあるので、スクリプトを実行し直して書き出す
+        with LOCK:
+            ensure_scene(r)
+            export_all(folder)
+        r["files"] = [f for f in FORMATS if (folder / f"model.{f}").exists()]
+        (folder / "meta.json").write_text(json.dumps(r, ensure_ascii=False, indent=1), encoding="utf-8")
     for f in formats:
         src = folder / f"model.{f}"
         if not src.exists():
@@ -1107,6 +1219,15 @@ async def static_js(req: Request):
     if not name.endswith(".js") or "/" in name or "\\" in name or not path.is_file():
         return Response(status_code=404)
     return FileResponse(path, media_type="text/javascript", headers={"Cache-Control": "no-store"})
+
+
+async def static_hdri(req: Request):
+    """ビューアーのレンダーモードの照明（static/hdri の .hdr だけ）"""
+    name = req.path_params["name"]
+    path = ROOT / "static" / "hdri" / name
+    if not name.endswith(".hdr") or "/" in name or "\\" in name or not path.is_file():
+        return Response(status_code=404)
+    return FileResponse(path, media_type="application/octet-stream")
 
 
 async def page_index(_: Request):
@@ -1148,15 +1269,490 @@ async def api_texture(req: Request):
     return FileResponse(f)
 
 
+HQ_LOCK = threading.Lock()   # 高品質の絵は一度に 1 枚（GPU のメモリを分け合わない）
+HQ_KEYS = ("hdr", "exposure", "rot", "con", "width", "height", "pos", "quat", "fov", "ortho", "ortho_h", "paint")
+
+
+def _hq_subprocess(req_json: Path):
+    import subprocess
+    with HQ_LOCK:
+        return subprocess.run([sys.executable, str(ROOT / "server.py"), "--hq", str(req_json)], capture_output=True, timeout=600)
+
+
+async def api_hq(req: Request):
+    """ビューアーの「高品質」：今の向き・照明のまま、別のプロセスの Blender が Cycles で描いた PNG を返す（GPU があれば GPU）。
+    作業中のシーン（AI の実行）には触れない"""
+    import subprocess
+    from starlette.concurrency import run_in_threadpool
+    folder = RUNS_DIR / f"{int(req.path_params['run_id']):04d}"
+    if not (folder / "model.glb").exists():
+        return Response(status_code=404)
+    try:
+        q = {k: v for k, v in (await req.json()).items() if k in HQ_KEYS}
+        hdr = (ROOT / "static" / "hdri" / str(q["hdr"])).resolve()
+        if hdr.suffix != ".hdr" or not hdr.is_file() or hdr.parent != (ROOT / "static" / "hdri").resolve():
+            return Response("照明の HDRI がありません", status_code=400)
+        nums = [float(q[k]) for k in ("exposure", "rot", "con", "width", "height", "fov", "ortho_h")]
+        nums += [float(v) for v in list(q["pos"]) + list(q["quat"])]
+        if not all(math.isfinite(v) for v in nums) or len(q["pos"]) != 3 or len(q["quat"]) != 4:
+            return Response("数が正しくありません", status_code=400)
+        if "paint" in q:                                 # 塗装の色の切り替え：塗り替える材質の名前と色（リニア 0〜1）
+            pt = q["paint"]
+            names, col = [str(n)[:128] for n in list(pt["names"])[:64]], [float(v) for v in pt["color"]]
+            if len(col) != 3 or not all(math.isfinite(v) and 0 <= v <= 1 for v in col):
+                return Response("塗装の色が正しくありません", status_code=400)
+            q["paint"] = {"names": names, "color": col}
+    except Exception:
+        return Response("頼みの形が正しくありません", status_code=400)
+    q["width"], q["height"] = (max(64, min(int(float(q[k])), 2400)) for k in ("width", "height"))
+    q.update(glb=str(folder / "model.glb"), hdr=str(hdr), out=str(folder / "hq.png"))
+    (folder / "hq.json").write_text(json.dumps(q), encoding="utf-8")
+    (folder / "hq.png").unlink(missing_ok=True)
+    try:
+        p = await run_in_threadpool(_hq_subprocess, folder / "hq.json")
+    except subprocess.TimeoutExpired:
+        return Response("時間内に描き終わりませんでした", status_code=504)
+    if p.returncode != 0 or not (folder / "hq.png").exists():
+        tail = (p.stderr or b"").decode("utf-8", "replace")[-800:]
+        return Response("描けませんでした\n" + tail, status_code=500)
+    return FileResponse(folder / "hq.png", media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
+FINISHES = ("candy_paint", "metallic_paint", "gloss_paint", "textured_plastic", "rubber", "leather", "brushed", "cast", "braided",
+            "clear_glass", "tire", "engraved")
+
+
+def _finish(m, b, fin: str, axis: int = 1) -> bool:
+    """材質の仕上げ（qm.material(finish=) の印。glTF の extras で渡る）を、Cycles のノードで組み立てる。模様は部品の中の座標
+    （メートル）で、UV が無くても貼れる。axis はヘアラインの筋の向き（0 = X、1 = Y、2 = Z）。知らない仕上げなら False"""
+    if fin not in FINISHES:
+        return False
+    nt = m.node_tree
+    N, L = nt.nodes, nt.links
+    tc, geo = N.new("ShaderNodeTexCoord"), N.new("ShaderNodeNewGeometry")
+
+    def put(sock, v):
+        if not b.inputs[sock].is_linked:
+            b.inputs[sock].default_value = v
+
+    def tex(kind, scale, stretch=None, **inp):
+        n = N.new(kind)
+        n.inputs["Scale"].default_value = scale
+        for k, v in inp.items():
+            n.inputs[k].default_value = v
+        src = tc.outputs["Object"]
+        if stretch is not None:
+            mp = N.new("ShaderNodeMapping")
+            mp.inputs["Scale"].default_value = stretch
+            L.new(src, mp.inputs["Vector"])
+            src = mp.outputs["Vector"]
+        L.new(src, n.inputs["Vector"])
+        return n
+
+    def bump(height, strength, dist, normal=None):
+        bp = N.new("ShaderNodeBump")
+        bp.inputs["Strength"].default_value = strength
+        bp.inputs["Distance"].default_value = dist
+        L.new(height, bp.inputs["Height"])
+        if normal is not None:
+            L.new(normal, bp.inputs["Normal"])
+        return bp.outputs["Normal"]
+
+    def rough(base, amp, fac):                         # 粗さのむら：base ± amp
+        if b.inputs["Roughness"].is_linked:
+            return
+        mr = N.new("ShaderNodeMapRange")
+        mr.inputs["To Min"].default_value, mr.inputs["To Max"].default_value = base - amp, base + amp
+        L.new(fac, mr.inputs["Value"])
+        L.new(mr.outputs["Result"], b.inputs["Roughness"])
+
+    def link_normal(sock, nrm):
+        if not b.inputs[sock].is_linked:
+            L.new(nrm, b.inputs[sock])
+
+    if fin == "candy_paint" and not b.inputs["Base Color"].is_linked:
+        # キャンディ塗装：金属の粒の下地（材質の色を明るくした色）の上に、材質の色の透明な層（Coat Tint）。層を通る道のりが長い
+        # 斜めの面ほど色が深く暗くなり、正面の明るい赤と、陰の深い赤の強い明暗が出る
+        c = list(b.inputs["Base Color"].default_value)[:3]
+        hi = max(c) or 1.0
+        # 光は色の層を行きと帰りの 2 回通るので、層の色を純色にすると、ほかの色がほぼ 0 になり、色が飽和した（狙いは、少しくすんだ深い色）。
+        # 層の色は白へ 6 割寄せ、下地は少し暗く
+        # 下地の粒の色は、材質の flake（金色の粒の下地など）。無ければ材質の色を明るくした色
+        fl = m.get("flake")
+        base_col = [float(v) * hi ** 0.6 * 0.95 for v in fl][:3] if fl is not None else [max(v, 0.0) ** 0.6 * 0.6 for v in c]
+        b.inputs["Base Color"].default_value = (*base_col, 1.0)
+        wm = 0.2 if fl is not None else 0.74          # 金色の粒の下地の上は、赤の層を濃く（白へ寄せすぎると金色が透けてオレンジになった）
+        put("Coat Tint", (*[(v / hi * (1.0 - wm) + wm) * 0.9 for v in c], 1.0))
+    if fin in ("candy_paint", "metallic_paint", "gloss_paint"):
+        # 塗装：クリア層（つやの映り込み）と、塗りのゆず肌（クリア層の面のゆるい波）。金属の粒は、下の色の層の面の向きを
+        # 粒ごとにばらつかせる（光の当たる所にきらめき）。キャンディは粒を 0.25 mm に、向きと明るさを少しばらつかせる：0.17 mm の粒は、
+        # 絵の 1 画素（寄りの絵で約 0.4 mm）より小さく見えなかった。0.4 mm・強いばらつきでは、砂のような粗いラメになった（狙いは細かいラメ）
+        put("Metallic", {"candy_paint": 0.7, "metallic_paint": 0.3}.get(fin, 0.0))
+        put("Roughness", {"candy_paint": 0.35, "metallic_paint": 0.3}.get(fin, 0.4))
+        put("Coat Weight", 1.0)
+        put("Coat Roughness", 0.16 if fin == "candy_paint" else 0.02)          # キャンディ：映り込みをやわらかく（しっとりしたつや）
+        # ゆず肌：キャンディは細かく（約 1.7 mm）少し強く（映り込みに細かなむらが出る）
+        peel = tex("ShaderNodeTexNoise", 600.0 if fin == "candy_paint" else 250.0, Detail=2.0 if fin == "candy_paint" else 1.0)
+        link_normal("Coat Normal", bump(peel.outputs["Fac"], 0.05 if fin == "candy_paint" else 0.025, 0.0003))
+        if fin != "gloss_paint":
+            vor = tex("ShaderNodeTexVoronoi", 4000.0 if fin == "candy_paint" else 6000.0)
+            sub = N.new("ShaderNodeVectorMath")
+            sub.operation = "SUBTRACT"
+            L.new(vor.outputs["Color"], sub.inputs[0])
+            sub.inputs[1].default_value = (0.5, 0.5, 0.5)
+            sc = N.new("ShaderNodeVectorMath")
+            sc.operation = "SCALE"
+            L.new(sub.outputs["Vector"], sc.inputs[0])
+            sc.inputs["Scale"].default_value = 0.14 if fin == "candy_paint" else 0.12
+            add = N.new("ShaderNodeVectorMath")
+            add.operation = "ADD"
+            L.new(geo.outputs["Normal"], add.inputs[0])
+            L.new(sc.outputs["Vector"], add.inputs[1])
+            nz = N.new("ShaderNodeVectorMath")
+            nz.operation = "NORMALIZE"
+            L.new(add.outputs["Vector"], nz.inputs[0])
+            link_normal("Normal", nz.outputs["Vector"])
+            if fin == "candy_paint" and not b.inputs["Base Color"].is_linked:      # 粒ごとの明るさのばらつき（0.85〜1.18 倍）
+                bw = N.new("ShaderNodeRGBToBW")
+                L.new(vor.outputs["Color"], bw.inputs[0])
+                mr = N.new("ShaderNodeMapRange")
+                mr.inputs["To Min"].default_value, mr.inputs["To Max"].default_value = 0.85, 1.18
+                L.new(bw.outputs[0], mr.inputs["Value"])
+                vm = N.new("ShaderNodeVectorMath")
+                vm.operation = "SCALE"
+                vm.inputs[0].default_value = tuple(b.inputs["Base Color"].default_value)[:3]
+                L.new(mr.outputs["Result"], vm.inputs["Scale"])
+                L.new(vm.outputs["Vector"], b.inputs["Base Color"])
+    elif fin == "textured_plastic":                     # しぼのある樹脂：細かい凹凸と、粗さのむら
+        n = tex("ShaderNodeTexNoise", 2500.0, Detail=3.0)
+        link_normal("Normal", bump(n.outputs["Fac"], 0.25, 0.00015))
+        rough(0.6, 0.08, tex("ShaderNodeTexNoise", 60.0, Detail=2.0).outputs["Fac"])
+    elif fin == "rubber":                               # ゴム：ごく細かい凹凸、粗く、映り込みが弱い（灰色に光らない）
+        n = tex("ShaderNodeTexNoise", 3000.0, Detail=2.0)
+        link_normal("Normal", bump(n.outputs["Fac"], 0.15, 0.0001))
+        rough(0.88, 0.06, tex("ShaderNodeTexNoise", 40.0, Detail=2.0).outputs["Fac"])
+        put("Specular IOR Level", 0.3)
+    elif fin == "leather":                              # 皮：しぼ（不ぞろいな粒）と、少しの毛羽の光
+        v = tex("ShaderNodeTexVoronoi", 1200.0)
+        link_normal("Normal", bump(v.outputs["Distance"], 0.35, 0.00025))
+        rough(0.55, 0.1, tex("ShaderNodeTexNoise", 80.0, Detail=2.0).outputs["Fac"])
+        put("Sheen Weight", 0.3)
+        put("Sheen Roughness", 0.4)
+    elif fin == "brushed":                              # ヘアライン：筋の向きに細長い模様（粗さと、ごく浅い凹凸）
+        st = [1.0, 1.0, 1.0]
+        st[axis] = 1.0 / 150.0
+        n = tex("ShaderNodeTexNoise", 3000.0, stretch=st, Detail=3.0)
+        rough(0.26, 0.12, n.outputs["Fac"])
+        link_normal("Normal", bump(n.outputs["Fac"], 0.05, 0.00005))
+    elif fin == "engraved":                             # 彫りの模様（唐草のように流れる細い溝）：なめらかなノイズの等高線を細い溝にし、溝の底は粗く暗く
+        nz = tex("ShaderNodeTexNoise", 22.0, Detail=2.0, Roughness=0.45, Distortion=0.6)
+        mu = N.new("ShaderNodeMath")
+        mu.operation = "MULTIPLY"
+        mu.inputs[1].default_value = 16.0
+        L.new(nz.outputs["Fac"], mu.inputs[0])
+        fr = N.new("ShaderNodeMath")
+        fr.operation = "FRACT"
+        L.new(mu.outputs["Value"], fr.inputs[0])
+        ln = N.new("ShaderNodeMapRange")                # 等高線の近くだけを細い線にする
+        ln.inputs["From Min"].default_value, ln.inputs["From Max"].default_value = 0.80, 0.97
+        L.new(fr.outputs["Value"], ln.inputs["Value"])
+        link_normal("Normal", bump(ln.outputs["Result"], 1.0, 0.0003))
+        rough(0.32, 0.16, ln.outputs["Result"])
+        if not b.inputs["Base Color"].is_linked:        # 溝の底を暗く（一様な照明でも模様が読める）
+            dk = N.new("ShaderNodeMix")
+            dk.data_type = "RGBA"
+            col = b.inputs["Base Color"].default_value
+            dk.inputs["A"].default_value = tuple(col)
+            dk.inputs["B"].default_value = (col[0] * 0.45, col[1] * 0.45, col[2] * 0.45, 1.0)
+            L.new(ln.outputs["Result"], dk.inputs["Factor"])
+            L.new(dk.outputs["Result"], b.inputs["Base Color"])
+    elif fin == "cast":                                 # 鋳物：ざらついた面
+        n = tex("ShaderNodeTexNoise", 1500.0, Detail=4.0)
+        link_normal("Normal", bump(n.outputs["Fac"], 0.12, 0.0002))
+        rough(0.45, 0.07, tex("ShaderNodeTexNoise", 50.0, Detail=2.0).outputs["Fac"])
+    elif fin == "braided":                              # 編んだ被覆：斜めに交わる 2 本の帯の模様
+        hs = []
+        for ang in (45.0, -45.0):
+            w = N.new("ShaderNodeTexWave")
+            w.wave_type, w.bands_direction = "BANDS", "X"
+            w.inputs["Scale"].default_value = 600.0
+            mp = N.new("ShaderNodeMapping")
+            mp.inputs["Rotation"].default_value = (0.0, math.radians(ang), math.radians(ang))
+            L.new(tc.outputs["Object"], mp.inputs["Vector"])
+            L.new(mp.outputs["Vector"], w.inputs["Vector"])
+            hs.append(w.outputs["Fac"])
+        mul = N.new("ShaderNodeMath")
+        mul.operation = "MULTIPLY"
+        L.new(hs[0], mul.inputs[0])
+        L.new(hs[1], mul.inputs[1])
+        link_normal("Normal", bump(mul.outputs["Value"], 0.5, 0.0004))
+        rough(0.5, 0.1, mul.outputs["Value"])
+    elif fin == "tire":                                 # タイヤのゴム：鈍いつや（丸い肩に光の筋が入る）と、細かい凹凸・粗さのむら
+        n = tex("ShaderNodeTexNoise", 1800.0, Detail=2.0)
+        link_normal("Normal", bump(n.outputs["Fac"], 0.12, 0.0001))
+        rough(0.55, 0.08, tex("ShaderNodeTexNoise", 30.0, Detail=3.0).outputs["Fac"])
+        put("Specular IOR Level", 0.45)
+    elif fin == "clear_glass":                          # 透きとおったガラス（灯りのレンズ）：光を通して曲げる。筋の入ったレンズの奥の反射鏡が、ゆがんで見える
+        put("Alpha", 1.0)                               # 透明度（ビューアー用）の代わりに、光を通す層で描く
+        put("Transmission Weight", 1.0)
+        put("Roughness", 0.02)
+        put("IOR", 1.5)
+        c = list(b.inputs["Base Color"].default_value)[:3]          # 色の向きはそのまま、明るさだけ上げる（白に近い色は透明、橙は橙のガラス）
+        hi = max(max(c), 1e-6)
+        put("Base Color", (*[v / hi for v in c], 1.0))
+    return True
+
+
+def _edge(m, b, radius: float) -> None:
+    """縁の丸み：Cycles の Bevel ノードで、角から radius（メートル）の中の面の向きを丸める（形は変えない）。仕上げの凹凸の
+    面の向きがすでにつながっていれば、それを Bevel の入力にはさむ（筋目と丸みの両方が効く）。クリア層の面の向きにも渡す"""
+    nt = m.node_tree
+    bv = nt.nodes.new("ShaderNodeBevel")
+    bv.samples = 8
+    bv.inputs["Radius"].default_value = radius
+    for sock in ("Normal", "Coat Normal"):
+        inp = b.inputs.get(sock)
+        if inp is None:
+            continue
+        if inp.is_linked:
+            src = inp.links[0].from_socket
+            if sock == "Normal":
+                nt.links.new(src, bv.inputs["Normal"])
+            else:
+                continue                                    # クリア層は自分の凹凸（ゆず肌）を残す
+        nt.links.new(bv.outputs["Normal"], inp)
+
+
+VARIATION = dict(ao=0.025, cavity=0.7, part=0.05, mottle=0.12, scale=4.0, rough=0.08)
+
+
+def _variation(m, b, k: float = 1.0) -> None:
+    """高品質の絵で、どの材質にも足す「むら」（部品 1 つが 1 色で、色が画一的に見えないように）：
+    くぼみ・継ぎ目の奥をわずかに暗く（Ambient Occlusion：ao の距離の中で、最大 cavity の割合）、部品ごとに明るさをほんの少し変え
+    （Object Info の Random で ± part）、大きめのむら（ノイズ。物の中の座標で scale）で色を ± mottle・粗さを ± rough だけ揺らす。
+    k で全体の強さ。光を通す材質（ガラス・レンズ）には付けない"""
+    if b.inputs["Transmission Weight"].default_value > 0.5 or b.inputs["Alpha"].default_value < 0.99 or k <= 0:
+        return
+    V = VARIATION
+    nt = m.node_tree
+    N, L = nt.nodes, nt.links
+
+    def maprange(src, lo, hi, a=0.0, b_=1.0):            # src の a〜b_ を lo〜hi へ（外は切る）
+        n = N.new("ShaderNodeMapRange")
+        n.clamp = True
+        n.inputs["From Min"].default_value, n.inputs["From Max"].default_value = a, b_
+        n.inputs["To Min"].default_value, n.inputs["To Max"].default_value = lo, hi
+        L.new(src, n.inputs["Value"])
+        return n.outputs["Result"]
+
+    def mul(a, b_):
+        n = N.new("ShaderNodeMath")
+        n.operation = "MULTIPLY"
+        L.new(a, n.inputs[0])
+        L.new(b_, n.inputs[1])
+        return n.outputs["Value"]
+
+    col = b.inputs["Base Color"]
+    if col.is_linked:
+        src = col.links[0].from_socket
+        L.remove(col.links[0])
+    else:
+        rgb = N.new("ShaderNodeRGB")
+        rgb.outputs[0].default_value = col.default_value
+        src = rgb.outputs[0]
+    ao = N.new("ShaderNodeAmbientOcclusion")
+    ao.inputs["Distance"].default_value = V["ao"]
+    ao.only_local, ao.samples = False, 8
+    tc = N.new("ShaderNodeTexCoord")
+    noise = N.new("ShaderNodeTexNoise")
+    noise.inputs["Scale"].default_value = V["scale"]
+    noise.inputs["Detail"].default_value = 2.0
+    L.new(tc.outputs["Object"], noise.inputs["Vector"])
+    f = mul(mul(maprange(ao.outputs["AO"], 1.0 - V["cavity"] * k, 1.0),
+                maprange(N.new("ShaderNodeObjectInfo").outputs["Random"], 1.0 - V["part"] * k, 1.0 + V["part"] * k)),
+            maprange(noise.outputs["Fac"], 1.0 - V["mottle"] * k, 1.0 + V["mottle"] * k, 0.3, 0.7))     # ノイズの値は 0.5 のまわりに集まる
+    sc_ = N.new("ShaderNodeVectorMath")
+    sc_.operation = "SCALE"
+    L.new(src, sc_.inputs["Vector"])
+    L.new(f, sc_.inputs["Scale"])
+    L.new(sc_.outputs["Vector"], col)
+    rs = b.inputs["Roughness"]
+    if not rs.is_linked:
+        r0 = rs.default_value
+        L.new(maprange(noise.outputs["Fac"], max(r0 - V["rough"] * k, 0.0), min(r0 + V["rough"] * k, 1.0), 0.3, 0.7), rs)
+
+
+def _long_axis(m) -> int:
+    """材質 m を使う部品の外接箱を足した、いちばん長い向き（ヘアラインの筋の向き）"""
+    tot = [0.0, 0.0, 0.0]
+    for o in bpy.context.scene.objects:
+        if o.type == "MESH" and any(s.material == m for s in o.material_slots):
+            for i in range(3):
+                tot[i] += o.dimensions[i]
+    return max(range(3), key=lambda i: tot[i])
+
+
+def render_hq(req_path: str) -> None:
+    """ビューアーの「高品質」の絵を描く（server.py --hq 頼み.json）。ビューアーのレンダーと同じ決まりで、塗装はクリアコート・
+    金属でない物の明るすぎる基本色を下げる・HDRI の照明（向き・コントラスト・露出）・Khronos PBR Neutral。光の跳ね返り・
+    奥まった所の陰・柔らかい影・床の映り込みは Cycles が計算する。床は模型の下端の明るい灰色の板、カメラに写る背景は上が暗い灰色"""
+    import numpy as np
+    from mathutils import Quaternion, Vector
+    q = json.loads(Path(req_path).read_text(encoding="utf-8"))
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.import_scene.gltf(filepath=q["glb"])
+    sc = bpy.context.scene
+    meshes = [o for o in sc.objects if o.type == "MESH"]
+    zmin = min((o.matrix_world @ mathutils.Vector(c)).z for o in meshes for c in o.bound_box)
+    paint = q.get("paint") or {}
+    paint_names = set(paint.get("names", []))
+    for m in bpy.data.materials:                        # 材質（static/index.html の renderMaterial と同じ決まり）
+        b = next((n for n in m.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None) if m.node_tree else None
+        if b is None:
+            continue
+        met = b.inputs["Metallic"].default_value
+        col = b.inputs["Base Color"]
+        if met < 0.5 and not col.is_linked:
+            c = list(col.default_value)
+            hi = max(c[:3])
+            if hi > 0.87:
+                col.default_value = [v * 0.87 / hi for v in c[:3]] + [c[3]]
+        if m.name in paint_names and not col.is_linked:          # ビューアーで選んだ塗装の色
+            col.default_value = (*paint["color"], 1)
+        fin = m.get("finish")
+        if fin and _finish(m, b, str(fin), _long_axis(m)):     # 仕上げの印があれば、その模様と層（名前での決まりは使わない）
+            _variation(m, b, float(q.get("variation", 1.0)))
+            continue
+        if re.search("paint|white|red|livery|shell|body|helmet", m.name, re.I) and met < 0.6:
+            b.inputs["Metallic"].default_value = 0.0
+            b.inputs["Roughness"].default_value = 0.45
+            b.inputs["Coat Weight"].default_value = 1.0
+            b.inputs["Coat Roughness"].default_value = 0.03
+        elif re.search("carbon", m.name, re.I) and met < 0.5:     # 炭素繊維：黒い樹脂の上の、つやのある透明な層
+            b.inputs["Metallic"].default_value = 0.0
+            b.inputs["Roughness"].default_value = 0.5
+            b.inputs["Coat Weight"].default_value = 1.0
+            b.inputs["Coat Roughness"].default_value = 0.08
+        _variation(m, b, float(q.get("variation", 1.0)))       # どの材質にも：くぼみの暗さ・部品ごとの明るさ・大きめのむら
+    for m in bpy.data.materials:                        # 縁の丸み（qm.material(edge=)）：形の角を、その半径で丸く見せる
+        b = next((n for n in m.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None) if m.node_tree else None
+        if b is not None and m.get("edge"):
+            _edge(m, b, float(m["edge"]))
+    # 床（ビューアーの床と同じ明るい灰色。少しつやがあり、映り込みと影を受ける）
+    me = bpy.data.meshes.new("_floor")
+    s_ = 200.0
+    me.from_pydata([(-s_, -s_, zmin), (s_, -s_, zmin), (s_, s_, zmin), (-s_, s_, zmin)], [], [(0, 1, 2, 3)])
+    fl = bpy.data.objects.new("_floor", me)
+    sc.collection.objects.link(fl)
+    fm = bpy.data.materials.new("_floor")
+    _use_nodes(fm)
+    fb = _node(fm.node_tree, "BSDF_PRINCIPLED")
+    fb.inputs["Base Color"].default_value = (0.386, 0.391, 0.402, 1)
+    fb.inputs["Roughness"].default_value = 0.3
+    me.materials.append(fm)
+    # 照明：HDRI（three.js の equirect（u = atan2(z, x)）と Blender（u = 0.5 − atan2(y, x)）は、glTF の軸の入れ替えのあとで一致する）。
+    # 暗い所をより暗くするコントラストもビューアーと同じ式（上位 1% より暗い所を (L/L99)^(c-1) 倍、平均の明るさは元に合わせる）
+    w = bpy.data.worlds.new("_w")
+    sc.world = w
+    _use_nodes(w)
+    nt = w.node_tree
+    N, Lk = nt.nodes, nt.links
+    N.clear()
+    img = bpy.data.images.load(q["hdr"])
+    con = float(q.get("con", 1.0))
+    if con > 1.0:
+        px = np.array(img.pixels[:], dtype=np.float32).reshape(-1, 4)
+        lum = px[:, :3] @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+        iw, ih = img.size
+        wt = np.repeat(np.cos(((np.arange(ih) + 0.5) / ih - 0.5) * np.pi), iw)
+        ref = max(float(np.sort(lum)[int(len(lum) * 0.99)]), 1e-6)
+        f = np.where(lum < ref, np.power(np.maximum(lum, 0) / ref, con - 1), 1.0)
+        k = float((lum * wt).sum() / max((lum * f * wt).sum(), 1e-9))
+        px[:, :3] *= (f * k)[:, None]
+        img.pixels = px.ravel()
+    tc, mp, env = N.new("ShaderNodeTexCoord"), N.new("ShaderNodeMapping"), N.new("ShaderNodeTexEnvironment")
+    env.image = img
+    # three.js は environmentRotation を逆向きにして引く（WebGLRenderer の「left-handed frame」）。Y まわりの −θ は、Blender の Z まわりの −θ
+    mp.inputs["Rotation"].default_value = (0.0, 0.0, -math.radians(float(q.get("rot", 0.0))))
+    Lk.new(tc.outputs["Generated"], mp.inputs["Vector"])
+    Lk.new(mp.outputs["Vector"], env.inputs["Vector"])
+    bg = N.new("ShaderNodeBackground")
+    Lk.new(env.outputs["Color"], bg.inputs["Color"])
+    # カメラに写る背景：上が暗い灰色、下が床の色（ビューアーの背景と同じ色。露出を打ち消す）
+    ex = 1.0 / max(float(q["exposure"]), 1e-3)
+    sep, rng, ramp = N.new("ShaderNodeSeparateXYZ"), N.new("ShaderNodeMapRange"), N.new("ShaderNodeValToRGB")
+    Lk.new(tc.outputs["Generated"], sep.inputs["Vector"])
+    Lk.new(sep.outputs["Z"], rng.inputs["Value"])
+    rng.inputs["From Min"].default_value, rng.inputs["From Max"].default_value = -0.1, 0.6
+    Lk.new(rng.outputs["Result"], ramp.inputs["Fac"])
+    ramp.color_ramp.elements[0].color = (0.386 * ex, 0.391 * ex, 0.402 * ex, 1)
+    ramp.color_ramp.elements[1].color = (0.070 * ex, 0.076 * ex, 0.087 * ex, 1)
+    plain, lp, mix = N.new("ShaderNodeBackground"), N.new("ShaderNodeLightPath"), N.new("ShaderNodeMixShader")
+    Lk.new(ramp.outputs["Color"], plain.inputs["Color"])
+    Lk.new(lp.outputs["Is Camera Ray"], mix.inputs[0])
+    Lk.new(bg.outputs["Background"], mix.inputs[1])
+    Lk.new(plain.outputs["Background"], mix.inputs[2])
+    Lk.new(mix.outputs["Shader"], N.new("ShaderNodeOutputWorld").inputs["Surface"])
+    # カメラ：three.js（Y が上）の位置と向きを Blender（Z が上）へ（X 軸まわりに 90°）
+    cd = bpy.data.cameras.new("_cam")
+    cam = bpy.data.objects.new("_cam", cd)
+    sc.collection.objects.link(cam)
+    sc.camera = cam
+    x, y, z = (float(v) for v in q["pos"])
+    cam.location = (x, -z, y)
+    qx, qy, qz, qw = (float(v) for v in q["quat"])
+    cam.rotation_mode = "QUATERNION"
+    cam.rotation_quaternion = Quaternion((1, 0, 0), math.radians(90)) @ Quaternion((qw, qx, qy, qz))
+    cd.sensor_fit = "VERTICAL"
+    if q.get("ortho"):
+        cd.type = "ORTHO"
+        cd.ortho_scale = float(q["ortho_h"])
+    else:
+        cd.angle = math.radians(float(q["fov"]))
+    span = max((o.matrix_world @ Vector(c) - cam.location).length for o in meshes for c in o.bound_box)
+    cd.clip_start, cd.clip_end = span / 2000, span * 20 + 500
+    # Cycles：GPU があれば GPU（OPTIX・CUDA・HIP・METAL・ONEAPI の順）、無ければ CPU（サンプルを減らす）。どちらもノイズ除去
+    sc.render.engine = "CYCLES"
+    gpu = ""
+    prefs = bpy.context.preferences.addons["cycles"].preferences
+    for kind in ("OPTIX", "CUDA", "HIP", "METAL", "ONEAPI"):
+        try:
+            prefs.compute_device_type = kind           # この OS に無い種類は設定できない
+        except Exception:
+            continue
+        prefs.get_devices()
+        if any(d.type == kind for d in prefs.devices):
+            for d in prefs.devices:
+                d.use = d.type == kind
+            gpu = kind
+            break
+    sc.cycles.device = "GPU" if gpu else "CPU"
+    sc.cycles.samples = 256 if gpu else 48
+    sc.cycles.use_denoising = True
+    with contextlib.suppress(Exception):
+        sc.cycles.denoiser = "OPENIMAGEDENOISE"
+        sc.cycles.denoising_use_gpu = bool(gpu)
+    with contextlib.suppress(Exception):
+        sc.view_settings.view_transform = "Khronos PBR Neutral"
+    sc.view_settings.exposure = math.log2(max(float(q["exposure"]), 1e-3))
+    sc.render.resolution_x, sc.render.resolution_y = int(q["width"]), int(q["height"])
+    sc.render.resolution_percentage = 100
+    sc.render.filepath = q["out"]
+    sc.render.image_settings.file_format = "PNG"
+    bpy.ops.render.render(write_still=True)
+
+
 VIEW_ROUTES = [
     ("/", page_index),
     ("/catalog", page_catalog),
     ("/static/{name}", static_js),
+    ("/static/hdri/{name}", static_hdri),
     ("/textures/{name}", api_texture),
     ("/api/runs", api_runs),
     ("/api/runs/{run_id:int}", api_run),
     ("/api/runs/{run_id:int}/{name}", api_file),
 ]
+VIEW_POST_ROUTES = [("/api/runs/{run_id:int}/hq", api_hq)]   # 高品質の絵（POST）
 
 
 def port_free(port: int) -> bool:
@@ -1190,7 +1786,7 @@ def same_output(info: dict | None) -> bool:
 
 def start_viewer_thread(port: int) -> None:
     """ビューアーを別スレッドで動かす（ファイルを配るだけで Blender には触れない）"""
-    viewer = Starlette(routes=[Route(p, fn) for p, fn in VIEW_ROUTES])
+    viewer = Starlette(routes=[Route(p, fn) for p, fn in VIEW_ROUTES] + [Route(p, fn, methods=["POST"]) for p, fn in VIEW_POST_ROUTES])
     server = uvicorn.Server(uvicorn.Config(viewer, host="127.0.0.1", port=port, log_level="warning"))
     threading.Thread(target=server.run, daemon=True).start()
     for _ in range(50):  # 待ち受けが始まるまで待つ（最大5秒）
@@ -1200,6 +1796,9 @@ def start_viewer_thread(port: int) -> None:
 
 
 def main() -> None:
+    if ARGS.hq:                                         # ビューアーの「高品質」（サーバーが別のプロセスで呼ぶ）
+        render_hq(ARGS.hq)
+        return
     try:
         make_sample_textures()
     except Exception as e:
@@ -1254,6 +1853,8 @@ def main() -> None:
         sys.exit(1)
     for p, fn in VIEW_ROUTES:
         mcp.custom_route(p, ["GET"])(fn)
+    for p, fn in VIEW_POST_ROUTES:
+        mcp.custom_route(p, ["POST"])(fn)
     app = mcp.streamable_http_app(host="127.0.0.1")
     VIEWER.update(url=url)
     log(f"bpy モデラー: ビューアー {url} ／ AI の接続先 {url}/mcp")
