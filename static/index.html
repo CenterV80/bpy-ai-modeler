@@ -17,7 +17,8 @@
   #view canvas { display:block; width:100%; height:100%; }
   #tools { position:absolute; left:10px; top:10px; right:10px; display:flex; gap:6px; flex-wrap:wrap; align-items:center; }
   #caption { position:absolute; left:10px; top:52px; font-size:13px; color:var(--sub); pointer-events:none; }
-  #hint { position:absolute; left:10px; bottom:10px; font-size:12px; color:var(--sub); pointer-events:none; }
+  #hint { position:absolute; left:10px; bottom:10px; font-size:12px; color:var(--sub); pointer-events:none;
+    background:rgba(17,19,24,.6); padding:2px 8px; border-radius:6px; }
   #views { position:absolute; left:10px; top:84px; display:flex; gap:4px; flex-wrap:wrap; }
   #views button { padding:3px 9px; font-size:12px; }
   #secBox { display:flex; gap:6px; align-items:center; background:rgba(17,19,24,.75); border:1px solid var(--line); border-radius:6px; padding:2px 8px; }
@@ -30,12 +31,21 @@
   #readout:empty, #measure:empty { display:none; }
   #measure { position:absolute; right:10px; bottom:32px; font:12px/1.6 ui-monospace,Menlo,Consolas,monospace; color:var(--text);
     background:rgba(17,19,24,.85); padding:6px 10px; border-radius:6px; border:1px solid var(--line); max-width:46%; }
+  #lightRot, #lightCon { width:90px; vertical-align:middle; }
+  #hqBox { position:absolute; inset:16px; z-index:5; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:8px;
+    background:rgba(17,19,24,.92); border-radius:8px; padding:12px; color:var(--sub); }
+  #hqBox[hidden] { display:none; }
+  #hqImg { max-width:100%; max-height:calc(100% - 60px); object-fit:contain; }
+  #hqImg:not([src]) { display:none; }
+  #hqBar { display:flex; gap:8px; }
   #tools select { background:#2a2f39; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:5px 6px; font:inherit; }
   .gridinfo { color:var(--sub); font-size:12px; }
   #empty { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; color:var(--sub);
     font-size:13px; text-align:center; padding:24px; pointer-events:none; }
   #empty[hidden] { display:none; }
   #side { background:var(--panel); border-left:1px solid var(--line); overflow:auto; }
+  #app.noside { grid-template-columns:1fr; }
+  #app.noside #side { display:none; }
   header { padding:12px; border-bottom:1px solid var(--line); }
   header h1 { font-size:16px; margin:0 0 2px; display:flex; align-items:center; gap:8px; }
   header p { margin:0; color:var(--sub); font-size:12px; }
@@ -81,6 +91,7 @@
   @media (max-width:820px) {
     #app { grid-template-columns:1fr; grid-template-rows:60vh auto; height:auto; }
     #side { border-left:0; border-top:1px solid var(--line); }
+    #app.noside { grid-template-rows:100vh; }
   }
 </style>
 <script type="importmap">
@@ -97,8 +108,22 @@
       <button id="tShade" class="on">シェード</button>
       <button id="tWire" class="on">ワイヤー</button>
       <button id="tTex" class="on" title="オフにすると粘土色で形だけを見る">テクスチャ</button>
+      <button id="tRender" title="写実的な描き方（周りの映り込み・柔らかい影・塗装の艶）">レンダー</button>
+      <span id="lightBox" hidden><select id="light" title="レンダーモードの照明（周りの映り込み）">
+        <option value="studio">照明：スタジオ（作った光の板）</option>
+        <option value="hdri-studio">照明：撮影スタジオ（HDRI）</option>
+        <option value="hdri-sky">照明：曇り空（HDRI）</option>
+        <option value="hdri-strip">照明：縦の光の筋のスタジオ（HDRI）</option>
+        <option value="hdri-spot">照明：暗いスタジオと丸いライト（HDRI）</option>
+        <option value="hdri-curtain">照明：黒いカーテンのスタジオ（HDRI）</option>
+      </select><input id="lightRot" type="range" min="0" max="360" step="5" value="0" title="照明の向き（HDRI を回す）"><input id="lightCon" type="range" min="1" max="4" step="0.1" value="1" title="照明のコントラスト（HDRI の暗い所をより暗くして、映り込みに濃い所を出す）"><select id="paint" title="車体の塗装の色（レンダーのときだけ。模型の色は変えない。高品質の絵にも使う）">
+        <option value="">塗装：元の色</option>
+        <option value="navy">塗装：紺（白の所）</option>
+        <option value="navy-all">塗装：紺（全部）</option>
+      </select><button id="tHQ" title="今の向き・照明のまま、サーバーが Cycles（光の跳ね返りを計算する描き方）で 1 枚描く。GPU があれば 15〜30 秒">高品質</button></span>
       <button id="tFrame">全体表示</button>
       <select id="unit" title="長さの単位"><option value="mm">mm</option><option value="m">m</option></select>
+      <button id="tSide" class="on" title="右の情報の欄を隠す・出す（I キー）">情報</button>
       <span class="gridinfo" id="gridInfo"></span>
     </div>
     <div id="views">
@@ -119,6 +144,7 @@
     <div id="measure"></div>
     <div id="readout"></div>
     <div id="caption"></div>
+    <div id="hqBox" hidden><div id="hqMsg"></div><img id="hqImg" alt=""><div id="hqBar"><a id="hqSave" class="btn" download>保存</a><button id="hqClose">閉じる</button></div></div>
     <div id="empty">まだ何も作っていません。<br>右の手順で AI をつなぎ、作りたいものを AI に頼んでください。</div>
     <div id="hint">ドラッグ: 回転 ／ 右ドラッグ: 移動 ／ ホイール: ズーム ／ ダブルクリック: 全体表示 ／ 座標は Blender の X・Y・Z（Z が上）</div>
   </div>
@@ -200,6 +226,9 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { Reflector } from 'three/addons/objects/Reflector.js';
+import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
 import { Section } from '/static/section.js';
 
 const $ = id => document.getElementById(id);
@@ -212,6 +241,8 @@ renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 view.prepend(renderer.domElement);
 
 const scene = new THREE.Scene();
+const urlq = new URLSearchParams(location.search);
+let renderMode = urlq.has('render');                    // レンダーモード（?render=1 で最初から）
 scene.background = new THREE.Color(0x16181d);
 const persp = new THREE.PerspectiveCamera(40, 1, 0.001, 1000);
 persp.position.set(1.2, 1, 1.6);
@@ -219,10 +250,19 @@ const ortho = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.001, 1000);
 let camera = persp, viewName = 'persp', orthoHalf = 1;
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
-scene.add(new THREE.HemisphereLight(0xffffff, 0x445066, 1.3));
+const hemi = new THREE.HemisphereLight(0xffffff, 0x445066, 1.3);
+scene.add(hemi);
+const rim = new THREE.DirectionalLight(0xdfe8ff, 0);     // レンダーモードの縁取りの光
+scene.add(rim);
+scene.add(rim.target);
 const sun = new THREE.DirectionalLight(0xffffff, 1.6);
 sun.position.set(3, 6, 4);
 scene.add(sun);
+const envSun = new THREE.DirectionalLight(0xffffff, 0);   // 磨くあいだだけ、HDRI の明るい所から選んだ向きで影を付ける光
+scene.add(envSun);
+scene.add(envSun.target);
+const ENV_DIFFUSE = { value: 1 };                          // HDRI の拡散の光に掛ける数（磨くあいだは 1 − ENV_SHARE）
+const ENV_SHARE = 0.75;                                    // HDRI の拡散の光のうち、影の付く光に置き換える割合
 let unit = (() => { try { return localStorage.getItem('unit') || 'mm'; } catch { return 'mm'; } })();
 $('unit').value = unit;
 const fmt = (m, digits) => unit === 'mm' ? `${(m * 1000).toFixed(digits ?? 1)}` : `${m.toFixed(digits ?? 4)}`;
@@ -245,8 +285,8 @@ function setGrid(span) {
 let viewGrid = null;
 function placeViewGrid() {
   if (viewGrid) { scene.remove(viewGrid); viewGrid.geometry.dispose(); viewGrid.material.dispose(); viewGrid = null; }
-  if (grid) grid.visible = viewName === 'persp';
-  if (viewName === 'persp') return;
+  if (grid) grid.visible = viewName === 'persp' && !renderMode;
+  if (viewName === 'persp' || renderMode) return;
   const box = modelBox();
   if (!box) return;
   const c = box.getCenter(new THREE.Vector3()), s = box.getSize(new THREE.Vector3());
@@ -266,6 +306,363 @@ function placeViewGrid() {
 }
 setGrid(2);
 
+/* ---------------------------------------------------------------- レンダーモード（写実的な描き方）
+   製品写真のスタジオのようにする（r170・2026-11-23）：
+   - 周りの映り込み：暗い部屋の天井に細長い光の板を 3 本、横と前後に柔らかい光の板、床は明るい灰色。この場面を PMREM にして
+     scene.environment にする。光の板の形が、塗装の上に長い光の筋として映る（RoomEnvironment は全体が明るく、白が飛んだ）
+   - 塗装：MeshPhysicalMaterial のクリアコート（下の色の層は少し粗く、上の透明な層はつるつる）。塗装は金属ではないので metalness 0。
+     金属でない物の基本色は、明るすぎる値（リニア 0.87 ＝ sRGB 240 より上）を下げる（白い塗料は 0.8 前後）
+   - 床：映り込み（Reflector の絵をぼかして薄く重ね、縁へ向けて背景に溶かす）と、影だけを描く面（ShadowMaterial）
+   - Neutral のトーンマッピング（色を保つ。AgX は赤が桃色になった）。露出は少し下げる
+   後の処理（GTAO）は、関係のない所に黒い四角を出したので使わない */
+let envMap = null, floor = null, shadowFloor = null, studioBg = null;
+const envCenter = new THREE.Vector3();
+let envDist = 1;
+// 照明：作った光の板のスタジオか、HDRI（実際の場所を 360° 撮った明るさの写真。Poly Haven の CC0。static/hdri）。
+// 露出は、白い塗装（基本色 0.8）の明るい面が sRGB 230 前後になるように、場面ごとに合わせた値
+const LIGHTS = {
+  'studio': { exposure: 0.75 },
+  'hdri-studio': { file: 'studio_small_09_1k.hdr', exposure: 1.45 },
+  'hdri-sky': { file: 'overcast_soil_puresky_1k.hdr', exposure: 0.6 },
+  // 暗い部屋に光源が少しだけある撮影スタジオ（塗装の映り込みに濃い所が出る。2026-11-25 に足した。Poly Haven の CC0）
+  'hdri-strip': { file: 'monochrome_studio_02_1k.hdr', exposure: 1.0 },
+  'hdri-spot': { file: 'ferndale_studio_01_1k.hdr', exposure: 0.5 },
+  'hdri-curtain': { file: 'studio_small_03_1k.hdr', exposure: 0.33 },
+};
+const envCache = {};
+const envTables = new Map();                  // HDRI ごとの、明るい所から向きを選ぶための表
+// HDRI の画素を、明るさ × 立体角の重みで選ぶ表（累積の和）と、全体の光の量 P（明るさ × 立体角の和）。
+// 選んだ向きから強さ P の光を当てると、平均で HDRI の拡散の光と同じ明るさになる（重みに比べた選び方）
+function hdrTable(tex) {
+  const { data, width: w, height: h } = tex.image;
+  const n = w * h, lum = new Float32Array(n);
+  for (let i = 0; i < n; i++) lum[i] = 0.2126 * data[4 * i] + 0.7152 * data[4 * i + 1] + 0.0722 * data[4 * i + 2];
+  // 選ぶ重みは、明るさを上位 0.5% で頭打ちにする（ソフトボックスの真ん中のような、ごく明るい点だけが選ばれて、影が一点の光の硬い影に
+  // なるのを避ける。光の強さ P は頭打ちにしない全体の量のまま）
+  const cap = Float32Array.from(lum).sort()[Math.floor(n * 0.995)];
+  const cdf = new Float64Array(n);
+  // 影の付く光は、高さ 30° より上から、高い光ほど選ばれやすく（重みに 高さの正弦の 2 乗）。低い光の影は床に長く濃く出すぎる
+  // （床の影の濃さは光の角度で変わらない。本当は低い光ほど床が受ける光は少なく、影は薄い）。
+  // 置き換えるのはその分の拡散の光だけ：拡散に掛ける数は 1 − 割合 × (上の光の量 / 全体の量)
+  const ymin = Math.sin(30 * Math.PI / 180);
+  let sum = 0, P = 0, Pall = 0;
+  for (let y = 0; y < h; y++) {
+    const lat = (0.5 - (y + 0.5) / h) * Math.PI, dw = Math.cos(lat) * (Math.PI / h) * (2 * Math.PI / w);   // 行 0 が上（flipY）
+    const sl = Math.sin(lat), up = sl > ymin;
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      Pall += lum[i] * dw;
+      if (up) { P += lum[i] * dw; sum += Math.min(lum[i], cap) * sl * sl * dw; }
+      cdf[i] = sum;
+    }
+  }
+  return { cdf, P, share: P / Math.max(Pall, 1e-9), data, w, h };
+}
+const _ed = new THREE.Vector3(), _ec = new THREE.Color();
+function envSample(t, u) {                    // 0〜1 の u から、HDRI の向き（three.js の座標、回す前）と色（明るさ 1 に直した色）
+  const { cdf, data, w, h } = t;
+  const target = u * cdf[cdf.length - 1];
+  let lo = 0, hi = cdf.length - 1;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (cdf[mid] < target) lo = mid + 1; else hi = mid; }
+  const x = lo % w, y = (lo / w) | 0;
+  const phi = ((x + 0.5) / w - 0.5) * 2 * Math.PI, lat = (0.5 - (y + 0.5) / h) * Math.PI;   // equirectUv の逆
+  _ed.set(Math.cos(lat) * Math.cos(phi), Math.sin(lat), Math.cos(lat) * Math.sin(phi));
+  const r = data[4 * lo], g = data[4 * lo + 1], b = data[4 * lo + 2], L = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  _ec.setRGB(r / Math.max(L, 1e-9), g / Math.max(L, 1e-9), b / Math.max(L, 1e-9));
+  return { dir: _ed, color: _ec };
+}
+let lightKey = (() => { const q = urlq.get('light'); if (LIGHTS[q]) return q;
+  try { const v = localStorage.getItem('light'); return LIGHTS[v] ? v : 'studio'; } catch { return 'studio'; } })();
+let lightRot = +(urlq.get('rot') ?? (() => { try { return localStorage.getItem('lightRot') || 0; } catch { return 0; } })()) || 0;
+let lightCon = Math.min(4, Math.max(1, +(urlq.get('con') ?? (() => { try { return localStorage.getItem('lightCon') || 1; } catch { return 1; } })()) || 1));
+// HDRI のコントラスト：明るい光源（明るさの上位 1%）はそのままにして、それより暗い所を (L / L95)^(c-1) 倍に暗くする。
+// 全体の平均の明るさ（球の面積の重み）は元に合わせ直す（拡散の明るさと露出が変わらない）。白い塗装は周りの光の色でほぼ決まるので、
+// 一様に明るい HDRI では、どの向きの面も白いままになる。暗い所を作ると、映り込みと面の明るさに濃い所が出る
+function hdrContrast(tex, c) {
+  const { data, width: w, height: h } = tex.image;
+  const n = w * h, lum = new Float32Array(n), wt = new Float32Array(h);
+  for (let y = 0; y < h; y++) wt[y] = Math.cos(((y + 0.5) / h - 0.5) * Math.PI);
+  let s0 = 0, ws = 0;
+  for (let i = 0; i < n; i++) {
+    const L = 0.2126 * data[4 * i] + 0.7152 * data[4 * i + 1] + 0.0722 * data[4 * i + 2];
+    lum[i] = L; s0 += L * wt[(i / w) | 0]; ws += wt[(i / w) | 0];
+  }
+  const sorted = Float32Array.from(lum).sort();
+  const ref = Math.max(sorted[Math.floor(n * 0.99)], 1e-6);
+  let s1 = 0;
+  const f = new Float32Array(n);
+  for (let i = 0; i < n; i++) { f[i] = lum[i] < ref ? Math.pow(Math.max(lum[i], 0) / ref, c - 1) : 1; s1 += lum[i] * f[i] * wt[(i / w) | 0]; }
+  const k = s1 > 0 ? s0 / s1 : 1;
+  for (let i = 0; i < n; i++) { const g = f[i] * k; data[4 * i] *= g; data[4 * i + 1] *= g; data[4 * i + 2] *= g; }
+  tex.needsUpdate = true;
+}
+async function lightEnv(key) {                // 照明の映り込みの地図（PMREM）。一度作ったら取っておく（コントラストごと）
+  const L = LIGHTS[key];
+  const ck = L.file ? `${key}|${lightCon}` : key;
+  if (envCache[ck]) return envCache[ck];
+  let t;
+  if (!L.file) t = studioEnvironment();
+  else {
+    const hdr = await new RGBELoader().setDataType(THREE.FloatType).loadAsync(`/static/hdri/${L.file}`);
+    if (lightCon > 1) hdrContrast(hdr, lightCon);
+    envTables.set(ck, hdrTable(hdr));
+    hdr.mapping = THREE.EquirectangularReflectionMapping;
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    t = pmrem.fromEquirectangular(hdr).texture;
+    pmrem.dispose(); hdr.dispose();
+  }
+  return (envCache[ck] = t);
+}
+async function applyLight() {
+  $('light').value = lightKey; $('lightRot').value = lightRot; $('lightCon').value = lightCon;
+  $('lightRot').disabled = $('lightCon').disabled = !LIGHTS[lightKey].file;
+  if (!renderMode) return;
+  const key = lightKey, con = lightCon;
+  let t;
+  try { t = await lightEnv(key); } catch (e) { console.warn('照明を読めませんでした', e); lightKey = 'studio'; t = await lightEnv('studio'); }
+  if (!renderMode || key !== lightKey || con !== lightCon) return;
+  envMap = t; scene.environment = t; refineReset(); dbg('env', key);
+  scene.environmentRotation.set(0, THREE.MathUtils.degToRad(lightRot), 0);
+  renderer.toneMappingExposure = LIGHTS[lightKey].exposure;
+  // 床の明るさは、露出に合わせて打ち消し、どの照明でも同じに見えるようにする（照明だけを比べられる）。
+  // 背景の絵（sRGB）は、three.js がトーンマッピング（露出）をかけないので、そのまま
+  const k = LIGHTS.studio.exposure / LIGHTS[lightKey].exposure;
+  if (floor) floor.material.uniforms.floorColor.value.setHex(FLOOR_HEX).multiplyScalar(k);
+}
+// 塗装の色の切り替え（レンダーのときだけ）。車体の塗装は、塗装らしい名前の材質のうち、面の広さがいちばん広いものの 10% 以上の
+// もの（ボタン・キャップなど小さな物の赤は変えない）。「白の所」は、元の色が白っぽい（どの色の成分も 0.4 より明るい）ものだけ
+const PAINTS = { navy: { hex: 0x223a70, light: true }, 'navy-all': { hex: 0x223a70, light: false } };   // 紺（JIS の紺色 #223A70）
+let paintKey = (() => { const q = urlq.get('paint'); if (q !== null) return PAINTS[q] ? q : '';
+  try { const v = localStorage.getItem('paint'); return PAINTS[v] ? v : ''; } catch { return ''; } })();
+function bodyPaints() {                       // 今の模型の、車体の塗装の材質（元の材質）の集まり
+  if (!shaded) return new Set();
+  if (shaded.userData.bodyPaints) return shaded.userData.bodyPaints;
+  const area = new Map(), a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+  shaded.updateMatrixWorld(true);
+  shaded.traverse(o => {
+    if (!o.isMesh || !o.geometry.attributes.position) return;
+    const mats = [].concat(o.userData.orig);
+    const pos = o.geometry.attributes.position, idx = o.geometry.index;
+    const k = Math.pow(Math.abs(o.matrixWorld.determinant()), 2 / 3);   // 部品の拡大の分（面の広さ）
+    const groups = o.geometry.groups.length ? o.geometry.groups : [{ start: 0, count: idx ? idx.count : pos.count, materialIndex: 0 }];
+    for (const g of groups) {
+      const m = mats[g.materialIndex ?? 0];
+      if (!m || !paintLike(m)) continue;
+      let s = 0;
+      for (let i = g.start; i + 2 < g.start + g.count; i += 3) {
+        const [i0, i1, i2] = idx ? [idx.getX(i), idx.getX(i + 1), idx.getX(i + 2)] : [i, i + 1, i + 2];
+        a.fromBufferAttribute(pos, i0); b.fromBufferAttribute(pos, i1).sub(a); c.fromBufferAttribute(pos, i2).sub(a);
+        s += b.cross(c).length() / 2;
+      }
+      area.set(m, (area.get(m) || 0) + s * k);
+    }
+  });
+  const top = Math.max(0, ...area.values());
+  return (shaded.userData.bodyPaints = new Set([...area].filter(([, v]) => v >= top * 0.1).map(([m]) => m)));
+}
+function paintColor(m) {                      // 元の材質 m の塗り替えの色（塗り替えないときは null）
+  const P = PAINTS[paintKey];
+  if (!P || !bodyPaints().has(m)) return null;
+  if (P.light && Math.min(m.color.r, m.color.g, m.color.b) < 0.4) return null;
+  return new THREE.Color(P.hex);
+}
+function applyPaint() {                       // 作ってあるレンダーの材質の色を、今の塗装の選びに合わせる
+  $('paint').value = paintKey;
+  for (const [m, r] of renderMats) r.color.copy(paintColor(m) ?? r.userData.baseColor);
+  refineReset();
+}
+const FLOOR_HEX = 0xa7a9ac;                   // 床の色（背景のいちばん下の色と同じにして、境目を消す）
+const renderMats = new Map();                 // 元の材質 → レンダーモードの材質
+function paintLike(m) { return /paint|white|red|livery|shell|body|helmet/i.test(m.name || '') && (m.metalness ?? 0) < 0.6; }
+function renderMaterial(m) {
+  if (!m || !m.isMeshStandardMaterial) return m;
+  if (renderMats.has(m)) return renderMats.get(m);
+  const color = m.color.clone();
+  const hi = Math.max(color.r, color.g, color.b);
+  if ((m.metalness ?? 0) < 0.5 && hi > 0.87) color.multiplyScalar(0.87 / hi);   // 金属でない物の基本色の上限
+  const base = { name: m.name, color, map: m.map, normalMap: m.normalMap, roughnessMap: m.roughnessMap, metalnessMap: m.metalnessMap,
+                 metalness: m.metalness, roughness: m.roughness, emissive: m.emissive, emissiveMap: m.emissiveMap,
+                 transparent: m.transparent, opacity: m.opacity, side: m.side, alphaTest: m.alphaTest,
+                 polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1, envMapIntensity: 1.0 };
+  let r;
+  if (paintLike(m)) {                        // 塗装：色の層（少し粗い）の上に、つるつるの透明な層
+    r = new THREE.MeshPhysicalMaterial({ ...base, metalness: 0, roughness: 0.45, clearcoat: 1.0, clearcoatRoughness: 0.03 });
+  } else if (/carbon/i.test(m.name || '') && (m.metalness ?? 0) < 0.5) {   // 炭素繊維：黒い樹脂の上の、つやのある透明な層
+    r = new THREE.MeshPhysicalMaterial({ ...base, metalness: 0, roughness: 0.5, clearcoat: 1.0, clearcoatRoughness: 0.08 });
+  } else if ((m.metalness ?? 0) > 0.5) {     // 金属
+    r = new THREE.MeshPhysicalMaterial(base);
+  } else {
+    r = new THREE.MeshStandardMaterial(base);
+  }
+  r.onBeforeCompile = sh => {                  // HDRI の拡散の光に、磨くあいだだけ 1 − ENV_SHARE を掛ける（映り込みはそのまま）
+    sh.uniforms.envDiffuse = ENV_DIFFUSE;
+    sh.fragmentShader = 'uniform float envDiffuse;\n' + sh.fragmentShader.replace('#include <lights_fragment_maps>',
+      THREE.ShaderChunk.lights_fragment_maps.replace('iblIrradiance += getIBLIrradiance( geometryNormal );',
+                                                     'iblIrradiance += getIBLIrradiance( geometryNormal ) * envDiffuse;'));
+  };
+  r.customProgramCacheKey = () => 'envDiffuse';
+  r.userData.baseColor = color.clone();
+  const pc = paintColor(m);
+  if (pc) r.color.copy(pc);
+  renderMats.set(m, r);
+  return r;
+}
+function studioEnvironment() {                // 映り込み用のスタジオ（光の強さは 1 を超える値で書く）
+  const env = new THREE.Scene();
+  const mat = (k, side = THREE.FrontSide) => new THREE.MeshBasicMaterial({ color: new THREE.Color().setScalar(k), side });
+  const room = new THREE.Mesh(new THREE.BoxGeometry(24, 12, 24), mat(0.08, THREE.BackSide));   // 暗い壁と天井
+  room.position.y = 5; env.add(room);
+  const fl = new THREE.Mesh(new THREE.PlaneGeometry(24, 24), mat(0.42));                   // 明るい灰色の床
+  fl.rotation.x = -Math.PI / 2; fl.position.y = -0.98; env.add(fl);
+  for (const x of [-2.4, 0, 2.4]) {                                                        // 天井の細長い光の板（車の長さの向き）
+    const p = new THREE.Mesh(new THREE.PlaneGeometry(1.2, 15), mat(8));
+    p.rotation.x = Math.PI / 2; p.position.set(x, 10.8, 0); env.add(p);
+  }
+  const panel = (w, h, k, x, y, z) => {
+    const p = new THREE.Mesh(new THREE.PlaneGeometry(w, h), mat(k, THREE.DoubleSide));
+    p.position.set(x, y, z); p.lookAt(0, y * 0.3, 0); env.add(p);
+  };
+  panel(6, 3.5, 4, 11, 3.2, 3);            // 横の大きな柔らかい光（主の光）
+  panel(4, 2.5, 0.9, -11, 2.5, -2);          // 反対の横（弱い）
+  panel(7, 1.6, 1.6, 0, 1.6, 11.5);          // 前の低い光（ノーズの筋）
+  panel(7, 2.5, 2.2, 0, 3.5, -11.5);         // 後ろ（縁取り）
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const t = pmrem.fromScene(env, 0.02).texture;
+  pmrem.dispose();
+  env.traverse(o => { if (o.isMesh) { o.geometry.dispose(); o.material.dispose(); } });
+  return t;
+}
+function studioBackground() {                 // 上が暗く、下（床の遠く）が明るい灰色のグラデーション
+  const c = document.createElement('canvas'); c.width = 2; c.height = 512;
+  const g = c.getContext('2d'), gr = g.createLinearGradient(0, 0, 0, 512);
+  gr.addColorStop(0, '#4b4e53'); gr.addColorStop(0.5, '#8a8c90'); gr.addColorStop(0.8, '#a7a9ac'); gr.addColorStop(1, '#a7a9ac');
+  g.fillStyle = gr; g.fillRect(0, 0, 2, 512);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+// 床の映り込み：鏡の絵（Reflector）を 7×7 のガウスでぼかして薄く足し、真ん中から縁へ透明にして背景に溶かす
+const FloorShader = {
+  name: 'StudioFloor',
+  uniforms: { color: { value: null }, tDiffuse: { value: null }, textureMatrix: { value: null },
+              floorColor: { value: new THREE.Color(FLOOR_HEX) }, strength: { value: 0.28 }, blur: { value: 0.0016 } },
+  vertexShader: `
+    uniform mat4 textureMatrix;
+    varying vec4 vUv;
+    varying vec2 vLocal;
+    #include <common>
+    #include <logdepthbuf_pars_vertex>
+    void main() {
+      vUv = textureMatrix * vec4(position, 1.0);
+      vLocal = position.xy;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      #include <logdepthbuf_vertex>
+    }`,
+  fragmentShader: `
+    uniform vec3 color;
+    uniform sampler2D tDiffuse;
+    uniform vec3 floorColor;
+    uniform float strength;
+    uniform float blur;
+    varying vec4 vUv;
+    varying vec2 vLocal;
+    #include <logdepthbuf_pars_fragment>
+    void main() {
+      #include <logdepthbuf_fragment>
+      vec2 uv = vUv.xy / vUv.w;
+      vec3 r = vec3(0.0);
+      float ws = 0.0;
+      for (int i = -3; i <= 3; i++) for (int j = -3; j <= 3; j++) {
+        float w = exp(-float(i * i + j * j) / 6.0);
+        r += texture2D(tDiffuse, uv + vec2(float(i), float(j)) * blur).rgb * w;
+        ws += w;
+      }
+      r /= ws;
+      float a = 1.0 - smoothstep(0.25, 1.0, length(vLocal) * 2.0);
+      gl_FragColor = vec4(floorColor + r * strength, a);
+      #include <tonemapping_fragment>
+      #include <colorspace_fragment>
+    }`,
+};
+function makeFloor() {
+  const px = renderer.getDrawingBufferSize(new THREE.Vector2());
+  floor = new Reflector(new THREE.PlaneGeometry(1, 1), { shader: FloorShader, clipBias: 0.001,
+    textureWidth: Math.max(256, px.x >> 1), textureHeight: Math.max(256, px.y >> 1) });
+  floor.material.transparent = true; floor.material.depthWrite = false;
+  floor.rotation.x = -Math.PI / 2; floor.renderOrder = -2;
+  const draw = floor.onBeforeRender;          // 鏡の絵には背景を入れない（床全体が明るくなるので）
+  floor.onBeforeRender = function (r, s, c) { const bg = s.background; s.background = null; draw.call(this, r, s, c); s.background = bg; };
+  scene.add(floor);
+  shadowFloor = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.ShadowMaterial({ opacity: 0.45, depthWrite: false }));
+  shadowFloor.rotation.x = -Math.PI / 2; shadowFloor.receiveShadow = true; shadowFloor.renderOrder = -1;
+  scene.add(shadowFloor);
+}
+function placeRenderLights() {
+  const box = modelBox();
+  if (!box) return;
+  const c = box.getCenter(new THREE.Vector3()), s = box.getSize(new THREE.Vector3()), len = s.length() || 1;
+  sun.position.copy(c).add(new THREE.Vector3(0.18, 1.0, 0.28).normalize().multiplyScalar(len * 1.5));   // ほぼ真上（影が車の下に落ちる）
+  sun.target.position.copy(c);
+  const cam = sun.shadow.camera, r = len * 0.6;
+  cam.left = -r; cam.right = r; cam.top = r; cam.bottom = -r; cam.near = len * 0.1; cam.far = len * 3.5;
+  cam.updateProjectionMatrix();
+  sun.shadow.bias = -0.0002; sun.shadow.normalBias = len * 0.0015;
+  const ec = envSun.shadow.camera, r2 = len * 1.4;          // 低い光の長い影も入る広さ
+  ec.left = -r2; ec.right = r2; ec.top = r2; ec.bottom = -r2; ec.near = len * 0.1; ec.far = len * 3.5; ec.updateProjectionMatrix();
+  envSun.shadow.bias = -0.0002; envSun.shadow.normalBias = len * 0.002; envSun.shadow.mapSize.set(2048, 2048);
+  envSun.target.position.copy(c); envCenter.copy(c); envDist = len * 1.5;
+  if (!floor) { makeFloor(); applyLight(); }
+  rim.position.copy(c).add(new THREE.Vector3(-0.6, 0.5, -0.9).normalize().multiplyScalar(len * 1.5));
+  rim.target.position.copy(c);
+  floor.scale.set(len * 3, len * 3, 1);
+  floor.position.set(c.x, box.min.y - len * 0.0006, c.z);
+  shadowFloor.scale.set(len * 3, len * 3, 1);                // 低い光の長い影も、板の端で切れないように
+  shadowFloor.position.set(c.x, box.min.y - len * 0.0003, c.z);
+  // 影の地図の奥行きの精度のため、近い面と遠い面をモデルの大きさに合わせる
+  persp.near = len * 0.01; persp.far = len * 20; persp.updateProjectionMatrix();
+  ortho.near = len * 0.01; ortho.far = len * 20; ortho.updateProjectionMatrix();
+}
+function setRender(on, force = false) {
+  if (on === renderMode && !force) return;
+  renderMode = on;
+  refineReset();
+  $('tRender').classList.toggle('on', on);
+  $('lightBox').hidden = !on;
+  if (on) {
+    studioBg = studioBg || studioBackground();
+    scene.background = studioBg; applyLight();
+    renderer.toneMapping = THREE.NeutralToneMapping; renderer.toneMappingExposure = LIGHTS[lightKey].exposure;   // 色を保つ（製品写真向け）
+    renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    hemi.intensity = 0; sun.intensity = 0.5; rim.intensity = 0; sun.castShadow = true; sun.shadow.mapSize.set(2048, 2048);
+    envSun.castShadow = true; envSun.intensity = 0;
+    if (!sun.target.parent) scene.add(sun.target);
+    shaded?.traverse(o => {
+      if (!o.isMesh) return;
+      o.material = Array.isArray(o.userData.orig) ? o.userData.orig.map(renderMaterial) : renderMaterial(o.userData.orig);
+      o.castShadow = true; o.receiveShadow = true;
+    });
+    if (wire) wire.visible = false;
+    if (grid) grid.visible = false;
+    if (viewGrid) viewGrid.visible = false;
+    placeRenderLights();
+    floor.visible = shadowFloor.visible = true;
+  } else {
+    scene.environment = null; scene.background = new THREE.Color(0x16181d);
+    renderer.toneMapping = THREE.NoToneMapping; renderer.toneMappingExposure = 1;
+    renderer.shadowMap.enabled = false; sun.castShadow = false; envSun.castShadow = false; envSun.intensity = 0;
+    hemi.intensity = 1.3; sun.intensity = 1.6; rim.intensity = 0; sun.position.set(3, 6, 4); sun.target.position.set(0, 0, 0);
+    shaded?.traverse(o => { if (o.isMesh) { o.castShadow = false; o.receiveShadow = false; } });
+    const box0 = modelBox(), len0 = box0 ? box0.getSize(new THREE.Vector3()).length() || 1 : 1;   // ふだんの近い面・遠い面に戻す
+    persp.near = len0 / 1000; persp.far = len0 * 100; persp.updateProjectionMatrix();
+    ortho.near = len0 / 1000; ortho.far = len0 * 10; ortho.updateProjectionMatrix();
+    applyLook();
+    if (wire) wire.visible = showWire;
+    placeViewGrid();
+    if (floor) floor.visible = shadowFloor.visible = false;
+  }
+  for (const m of renderMats.values()) m.needsUpdate = true;
+  if ($('secAxis').value) clipMaterials(true, true);
+}
+
 function fitOrtho() {
   const w = view.clientWidth, h = Math.max(view.clientHeight, 1);
   const a = w / h;
@@ -280,7 +677,100 @@ function resize() {
   fitOrtho();
 }
 new ResizeObserver(resize).observe(view);
-renderer.setAnimationLoop(() => { controls.update(); if (section.active) section.sync(!!shaded?.visible); renderer.render(scene, camera); });
+
+/* ---------------------------------------------------------------- 止まったら磨く（レンダーモードだけ。2026-11-25）
+   カメラが止まっている間、毎フレーム、1 ピクセルより小さくずらした絵を、太陽を少しずらした影で描き、画面に出た絵を写し取って平均していく。
+   輪郭がなめらかになり、影は接地の所が濃く、離れると柔らかくなる。画面に出た絵そのものを重ねるので、
+   トーンマッピング・色の変換・背景は、ふだんの 1 枚と同じ。128 枚を重ねたら描き直さない（GPU を使い続けない。2026-11-25 の夜、
+   毎コマ描き続けると、画面なしの Edge の撮影で仮想の時間が進まなくなり、撮影が終わらなかった）。カメラを動かす・照明を変える・
+   模型を読み込む・画面を操作すると、ふだんの 1 枚に戻って磨き直す */
+function refineReset() { refineReset.dirty = true; }   // 場面が変わったときに呼ぶ（読み込みの順に関わらず呼べるよう function で書く）
+const refine = (() => {
+  const MAX = 128, SUN_DEG = 6;               // 重ねる枚数、太陽をずらす角度（光源の広がり）
+  const ON = urlq.get('refine') !== '0';      // ?refine=0 で磨かない（比べるとき）
+  const size = new THREE.Vector2(), refCam = new THREE.Matrix4(), refProj = new THREE.Matrix4();
+  const quadCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+  const vs = 'varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }';
+  const flat = { depthTest: false, depthWrite: false, toneMapped: false };
+  const blend = new THREE.ShaderMaterial({ ...flat, vertexShader: vs,
+    uniforms: { tNew: { value: null }, tOld: { value: null }, w: { value: 1 } },
+    fragmentShader: `uniform sampler2D tNew, tOld; uniform float w; varying vec2 vUv;
+      void main() { gl_FragColor = mix(texture2D(tOld, vUv), texture2D(tNew, vUv), w); }` });
+  const show = new THREE.ShaderMaterial({ ...flat, vertexShader: vs, uniforms: { tAcc: { value: null } },
+    fragmentShader: `uniform sampler2D tAcc; varying vec2 vUv;
+      void main() { gl_FragColor = vec4(texture2D(tAcc, vUv).rgb, 1.0); }` });
+  const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), blend);
+  quad.frustumCulled = false;
+  const sp = new THREE.Vector3(), d = new THREE.Vector3(), u = new THREE.Vector3(), v = new THREE.Vector3();
+  let shot = null, acc = [], cur = 0, n = 0;
+  const halton = (i, b) => { let f = 1, r = 0; for (; i > 0; i = Math.floor(i / b)) { f /= b; r += f * (i % b); } return r; };
+  // 慣性で止まりかけのカメラは、わずかに動き続ける。画面で 0.02 ピクセルほどより小さい違いは、止まっているとみなす
+  const same = (a, b) => a.elements.every((x, i) => Math.abs(x - b.elements[i]) <= 2e-5 * (1 + Math.abs(x)));
+  function ensure() {                         // 画面の大きさの絵を用意する（大きさが変わったら作り直す）
+    renderer.getDrawingBufferSize(size);
+    if (shot && shot.image.width === size.x && shot.image.height === size.y) return;
+    shot?.dispose(); acc.forEach(t => t.dispose());
+    shot = new THREE.FramebufferTexture(size.x, size.y);
+    const type = renderer.extensions.has('EXT_color_buffer_float') ? THREE.FloatType : THREE.HalfFloatType;
+    acc = [0, 1].map(() => new THREE.WebGLRenderTarget(size.x, size.y,
+      { type, depthBuffer: false, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter }));
+    n = 0;
+  }
+  return function render() {
+    camera.updateMatrixWorld();
+    if (refineReset.dirty) { refineReset.dirty = false; n = 0; }
+    if (!ON || !renderMode || !same(camera.matrixWorld, refCam) || !same(camera.projectionMatrix, refProj)) {
+      refCam.copy(camera.matrixWorld); refProj.copy(camera.projectionMatrix);
+      n = 0; renderer.render(scene, camera); return;     // 動いている間は、ふだんの 1 枚
+    }
+    ensure();
+    if (n >= MAX) return;                     // 磨き終わった：描き直さない（画面には最後の絵が残る。GPU を休ませ、画面なしの撮影の時計も進む）
+    const k = n;
+    if (k) {                                  // 最初の 1 枚はずらさない（ふだんの絵と同じ）
+      camera.setViewOffset(size.x, size.y, halton(k, 2) - 0.5, halton(k, 3) - 0.5, size.x, size.y);
+      sp.copy(sun.position);                  // 太陽を、光の向きに直交する円の中でずらす
+      d.subVectors(sp, sun.target.position);
+      const L = d.length();
+      u.set(0, 1, 0).cross(d); if (u.lengthSq() < 1e-6 * L * L) u.set(1, 0, 0).cross(d);
+      u.normalize(); v.crossVectors(d, u).normalize();
+      const r = Math.sqrt(halton(k, 5)) * Math.tan(THREE.MathUtils.degToRad(SUN_DEG)) * L, a = 2 * Math.PI * halton(k, 7);
+      sun.position.addScaledVector(u, r * Math.cos(a)).addScaledVector(v, r * Math.sin(a));
+      const tb = envTables.get(`${lightKey}|${lightCon}`);
+      if (tb) {                               // HDRI の明るい所から向きを選び、影の付く光を当てる（拡散の光の ENV_SHARE を置き換える）
+        const e = envSample(tb, halton(k, 11));
+        e.dir.applyEuler(scene.environmentRotation);   // three.js は HDRI を environmentRotation の向きに回して見せる
+        envSun.position.copy(envCenter).addScaledVector(e.dir, envDist);
+        envSun.color.copy(e.color); envSun.intensity = tb.P * ENV_SHARE;
+        ENV_DIFFUSE.value = 1 - ENV_SHARE * tb.share;
+      }
+    }
+    renderer.render(scene, camera);
+    if (k) { camera.clearViewOffset(); sun.position.copy(sp); envSun.intensity = 0; ENV_DIFFUSE.value = 1; }
+    renderer.copyFramebufferToTexture(shot);  // 画面に出た絵（トーンマッピングと色の変換のあと）を写し取る
+    blend.uniforms.tNew.value = shot; blend.uniforms.tOld.value = acc[cur].texture; blend.uniforms.w.value = 1 / (k + 1);
+    quad.material = blend; renderer.setRenderTarget(acc[1 - cur]); renderer.render(quad, quadCam);
+    cur = 1 - cur; n++;
+    show.uniforms.tAcc.value = acc[cur].texture;
+    quad.material = show; renderer.setRenderTarget(null); renderer.render(quad, quadCam);
+  };
+})();
+// 画面の操作（ボタン・入力・キー・クリック）で場面が変わることがあるので、重ねた絵を捨てる
+for (const ev of ['input', 'change', 'click', 'keydown']) document.addEventListener(ev, refineReset, true);
+const DBG = urlq.has('dbg');                   // ?dbg=1：進み具合をコンソールに書く（画面なしの撮影で止まる所を探す）
+let dbgFrames = 0, dbgT0 = performance.now();
+function dbg(...a) { if (DBG) console.log('[dbg]', Math.round(performance.now() - dbgT0), ...a); }
+if (DBG) {                                     // 通信の始まりと終わり（終わらない通信があると、画面なしの撮影の時計が止まる）
+  const f0 = window.fetch.bind(window);
+  window.fetch = (u, o) => { const k = String(u).slice(0, 60); dbg('fetch start', k);
+    return f0(u, o).then(r => { dbg('fetch head', k, r.status); return r; }, e => { dbg('fetch fail', k, String(e)); throw e; }); };
+}
+renderer.setAnimationLoop(() => {
+  controls.update();
+  if (section.active) section.sync(!!shaded?.visible);
+  const t = performance.now();
+  refine();
+  if (DBG && (++dbgFrames % 30 === 0 || dbgFrames < 4)) dbg('frame', dbgFrames, 'ms', Math.round(performance.now() - t), 'render', renderMode, 'shaded', !!shaded);
+});
 
 /* ---------------------------------------------------------------- 断面 */
 // 断面の軸（Blender の X・Y・Z）→ three.js で「消す側」の向きと、位置の符号。Y で切ると前（-Y）側を消して前から見る
@@ -292,11 +782,44 @@ let clipOn = null;
 function clipMaterials(on, force = false) {
   if (on === clipOn && !force) return;        // 切り替えたときだけ（材質の作り直しは重いので）
   clipOn = on;
-  const mats = new Set([clay]);
+  const mats = new Set([clay, ...renderMats.values()]);
   shaded?.traverse(o => { if (o.isMesh) [].concat(o.userData.orig).forEach(m => mats.add(m)); });
   if (wire) mats.add(wire.material);
   for (const m of mats) { m.clippingPlanes = on ? section.planes : null; m.needsUpdate = true; }
 }
+// 断面で数える立体の一覧。glTF は 1 つの部品をマテリアルごとの面の束（Mesh）に分けるので、塗り分けた部品は束の 1 つ 1 つが
+// 穴の開いた面になり、切り口の数え方（ステンシル）が狂う（関係のない所に切り口の色が出る）。同じ部品の束は 1 つにまとめて数える
+let secMerged = [];
+function sectionSolids(root) {
+  secMerged.forEach(g => g.dispose());          // 前に作った、まとめた形を捨てる
+  secMerged = [];
+  const out = [], seen = new Set();
+  root.updateMatrixWorld(true);
+  root.traverse(o => {
+    if (!o.isMesh || seen.has(o)) return;
+    const sib = o.parent && o.parent !== root ? o.parent.children.filter(c => c.isMesh) : [];
+    if (sib.length < 2 || sib.some(c => c.children.length)) { out.push(o); return; }
+    sib.forEach(c => seen.add(c));
+    const geos = sib.map(c => {
+      const g = c.geometry.clone();
+      for (const k of Object.keys(g.attributes)) if (k !== 'position') g.deleteAttribute(k);   // 数えるのは形だけ
+      return g.applyMatrix4(c.matrix);
+    });
+    const merged = geos.every(g => !!g.index) || geos.every(g => !g.index) ? mergeGeometries(geos) : null;
+    if (!merged) { sib.forEach(c => out.push(c)); return; }
+    geos.forEach(g => g.dispose());
+    secMerged.push(merged);
+    const proxy = new THREE.Mesh(merged);
+    proxy.name = o.parent.name;
+    proxy.matrixAutoUpdate = false;
+    proxy.matrix.copy(o.parent.matrixWorld);
+    proxy.userData.orig = sib[0].userData.orig;
+    Object.defineProperty(proxy, 'visible', { get: () => sib[0].visible, set: () => {} });   // 表示は元の部品に合わせる
+    out.push(proxy);
+  });
+  return out;
+}
+
 function updateSection(rebuild = false) {
   const ax = $('secAxis').value;
   const box = modelBox();
@@ -306,9 +829,7 @@ function updateSection(rebuild = false) {
     return;
   }
   if (rebuild || secBuilt !== shaded) {
-    const meshes = [];
-    shaded.traverse(o => { if (o.isMesh) meshes.push(o); });
-    section.build(meshes, m => {
+    section.build(sectionSolids(shaded), m => {
       const c = ([].concat(m.userData.orig)[0]?.color || new THREE.Color(0.7, 0.7, 0.7)).clone();
       return { color: c.clone().lerp(new THREE.Color(1, 1, 1), 0.25), ink: c.clone().multiplyScalar(0.3) };
     });
@@ -438,6 +959,7 @@ function dispose(obj) {
 }
 
 async function loadModel(run) {
+  dbg('load start', run.id);
   const base = `/api/runs/${run.id}/`;
   let nextShaded = null, nextWire = null;
   if (run.files.includes('glb')) {
@@ -466,13 +988,15 @@ async function loadModel(run) {
   if (shaded) { shaded.traverse(o => { if (o.isMesh) o.material = o.userData.orig; }); scene.remove(shaded); dispose(shaded); }
   if (wire) { scene.remove(wire); dispose(wire); }
   shaded = nextShaded; wire = nextWire;
-  if (shaded) { shaded.visible = showShade; scene.add(shaded); applyLook(); }
-  if (wire) { wire.visible = showWire; scene.add(wire); }
+  if (shaded) { shaded.visible = showShade; scene.add(shaded); applyLook(); if (renderMode) setRender(true, true); }
+  if (wire) { wire.visible = showWire && !renderMode; scene.add(wire); }
   $('empty').hidden = !!(shaded || wire);
   const box = modelBox();
   if (box) setGrid(box.getSize(new THREE.Vector3()).length());
   if (!framed && (shaded || wire)) { frameAll(); framed = true; }
   if ($('secAxis').value) updateSection(true);
+  dbg('load done', run.id);
+  if (urlq.has('hq') && renderMode && !loadModel.hqDone) { loadModel.hqDone = true; setTimeout(() => $('tHQ').click(), 300); }   // ?hq=1：読み込んだら高品質を 1 回描く
 }
 
 function modelBox() {
@@ -530,7 +1054,62 @@ function toggle(btn, key) {
 toggle($('tShade'), 'shade');
 toggle($('tWire'), 'wire');
 $('tFrame').onclick = frameAll;
-$('tTex').onclick = () => { showTex = !showTex; $('tTex').classList.toggle('on', showTex); applyLook(); };
+// 右の情報の欄を隠す・出す（隠すと絵が全幅になる。ブラウザーに覚えさせる）
+function setSide(show) {
+  $('app').classList.toggle('noside', !show);
+  $('tSide').classList.toggle('on', show);
+  try { localStorage.setItem('side', show ? '1' : '0'); } catch { /* 保存できなくても動く */ }
+}
+$('tSide').onclick = () => setSide($('app').classList.contains('noside'));
+addEventListener('keydown', e => {
+  if ((e.key === 'i' || e.key === 'I') && !e.ctrlKey && !e.metaKey && !e.altKey && !/^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName)) {
+    setSide($('app').classList.contains('noside'));
+  }
+});
+try { if (localStorage.getItem('side') === '0') setSide(false); } catch { /* 保存できなくても動く */ }
+$('tTex').onclick = () => { showTex = !showTex; $('tTex').classList.toggle('on', showTex); if (renderMode) setRender(true, true); else applyLook(); };
+$('tRender').onclick = () => setRender(!renderMode);
+$('light').onchange = () => { lightKey = $('light').value; try { localStorage.setItem('light', lightKey); } catch { /* 無視 */ } applyLight(); };
+// 高品質：今のカメラ（three.js の位置と向き）・照明（HDRI・露出・向き・コントラスト）・画面の大きさを送り、サーバーが別の
+// プロセスの Blender の Cycles で描いた絵を、窓に出す（作ったスタジオのときは、近い「縦の光の筋のスタジオ」の HDRI で描く）
+let hqUrl = null;
+$('tHQ').onclick = async () => {
+  if (selected === null) return;
+  const L = LIGHTS[lightKey].file ? LIGHTS[lightKey] : LIGHTS['hdri-strip'];
+  const dpr = Math.min(devicePixelRatio, 2), w = view.clientWidth, h = view.clientHeight;
+  const k = Math.min(1, 2400 / (Math.max(w, h) * dpr));
+  camera.updateMatrixWorld();
+  const p = camera.position, q = camera.quaternion;
+  const body = { hdr: L.file, exposure: L.exposure, rot: lightRot, con: lightCon, width: Math.round(w * dpr * k), height: Math.round(h * dpr * k),
+                 pos: [p.x, p.y, p.z], quat: [q.x, q.y, q.z, q.w], fov: persp.fov, ortho: camera === ortho,
+                 ortho_h: (ortho.top - ortho.bottom) / ortho.zoom };
+  const pm = [...bodyPaints()].filter(m => paintColor(m));
+  if (pm.length) { const c = paintColor(pm[0]); body.paint = { names: [...new Set(pm.map(m => m.name))], color: [c.r, c.g, c.b] }; }
+  $('hqBox').hidden = false; $('hqImg').removeAttribute('src'); $('hqSave').hidden = true;
+  $('hqMsg').textContent = 'サーバーが Cycles で描いています（GPU があれば 15〜30 秒）…';
+  $('tHQ').disabled = true;
+  try {
+    const r = await fetch(`/api/runs/${selected}/hq`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    if (!r.ok) throw new Error((await r.text()).slice(0, 400));
+    if (hqUrl) URL.revokeObjectURL(hqUrl);
+    hqUrl = URL.createObjectURL(await r.blob());
+    $('hqImg').src = hqUrl; $('hqSave').href = hqUrl; $('hqSave').download = `run${selected}_hq.png`; $('hqSave').hidden = false;
+    $('hqMsg').textContent = '';
+  } catch (e) {
+    $('hqMsg').textContent = '描けませんでした：' + e.message;
+  } finally {
+    $('tHQ').disabled = false;
+  }
+};
+$('hqClose').onclick = () => { $('hqBox').hidden = true; };
+$('lightRot').oninput = () => { lightRot = +$('lightRot').value; try { localStorage.setItem('lightRot', lightRot); } catch { /* 無視 */ } applyLight(); };
+$('paint').onchange = () => { paintKey = $('paint').value; try { localStorage.setItem('paint', paintKey); } catch { /* 無視 */ } applyPaint(); };
+$('paint').value = paintKey;
+$('lightCon').onchange = () => { lightCon = +$('lightCon').value; try { localStorage.setItem('lightCon', lightCon); } catch { /* 無視 */ } applyLight(); };
+applyLight();
+// 道具の列が折り返したら（窓が狭いとき・レンダーの欄が出たとき）、題と視点のボタンをその下へずらす（重ならないように）
+const placeBars = () => { const b = $('tools').offsetTop + $('tools').offsetHeight; $('caption').style.top = `${b + 10}px`; $('views').style.top = `${b + 42}px`; };
+new ResizeObserver(placeBars).observe($('tools'));
 renderer.domElement.addEventListener('dblclick', frameAll);
 
 /* ---------------------------------------------------------------- 画面 */
@@ -640,7 +1219,9 @@ async function poll() {
       try { sessionStorage.setItem('setup-closed', '1'); } catch { /* 無視 */ }
     }
     const latest = runs.length ? runs[runs.length - 1].id : 0;
-    if (latest && ($('follow').checked && latest !== before || selected === null)) await select(latest);
+    const asked = selected === null && +urlq.get('run');           // ?run=番号 で、最初にその実行を開く
+    if (asked && runs.some(r => r.id === asked)) await select(asked);
+    else if (latest && ($('follow').checked && latest !== before || selected === null)) await select(latest);
     else renderList();
   } catch {
     setConnected(false);
